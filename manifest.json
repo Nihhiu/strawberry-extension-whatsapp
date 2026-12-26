@@ -1,7 +1,7 @@
 {
   "id": "com.strawberry.whatsapp",
   "name": "WhatsApp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "WhatsApp chats extension. In WhatsApp, go to Settings → Linked Devices and scan the QR code shown in Strawberry. Experimental — unofficial automation may put your account at risk.",
   "platform": {
     "name": "WhatsApp",
@@ -22,7 +22,8 @@
     "delete",
     "typing",
     "readReceipts",
-    "groups"
+    "groups",
+    "voiceNotes"
   ],
   "formatting": {
     "rules": {

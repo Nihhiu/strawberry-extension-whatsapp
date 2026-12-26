@@ -11,6 +11,9 @@
 // Teste offline (sem ligar ao WhatsApp):  STRAWBERRY_OFFLINE=1 npm start
 import { rm } from "node:fs/promises";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BridgeError, createBridgeServer } from "./common/bridge-server.mjs";
@@ -23,6 +26,7 @@ import {
   isGroupJid,
   mapStatus,
   normalizeBaileysMessage,
+  presenceTypingOf,
   reactionOf,
 } from "./normalize.mjs";
 
@@ -128,6 +132,22 @@ function rememberChat(jid, patch = {}) {
   return chats.get(jid);
 }
 
+// Presença (typing remoto): o WhatsApp só envia presence.update de
+// conversas subscritas — sem `presenceSubscribe` por JID, nenhum
+// `composing` chega e o indicador de entrada nunca aparece na app.
+// Subscrições vivem na ligação: o conjunto esvazia a cada socket novo e
+// a renovação acontece no `connection open` (chats conhecidos) e nos
+// upserts (conversas novas). Baileys 7: `presenceSubscribe` (fallback
+// defensivo ao nome antigo `sendPresenceSubscribe`).
+const presenceSubscribed = new Set();
+function subscribePresence(jid) {
+  if (!sock || !jid || jid === "status@broadcast" || presenceSubscribed.has(jid)) return;
+  presenceSubscribed.add(jid);
+  const subscribe = sock.presenceSubscribe ?? sock.sendPresenceSubscribe;
+  if (!subscribe) return;
+  void subscribe.call(sock, jid).catch(() => { presenceSubscribed.delete(jid); });
+}
+
 function applyNormalized(norm, { silent = false, fromHistory = false } = {}) {
   const { externalId, message } = norm;
   const list = messagesByChat.get(externalId) ?? [];
@@ -211,6 +231,7 @@ async function connect() {
     // chats.upsert nem o histórico — a bridge ficava com 0 conversas.
     syncFullHistory: true,
   });
+  presenceSubscribed.clear();
 
   sock.ev.on("creds.update", saveCreds);
 
@@ -222,6 +243,8 @@ async function connect() {
     if (connection === "open") {
       qrDataUrl = null;
       setAuth("logged_in");
+      // Renovar subscrições de presença (typing remoto) a cada ligação.
+      for (const jid of chats.keys()) subscribePresence(jid);
       // Sem chats em memória (reconexão), pelo menos os grupos servem-se
       // diretamente — as DMs vêm do histórico no pairing ou do store local.
       if (chats.size === 0 && sock?.groupFetchAllParticipating) {
@@ -258,6 +281,7 @@ async function connect() {
         ...(typeof chat.unreadCount === "number" ? { unread: chat.unreadCount } : {}),
         ...(chat.conversationArchived != null ? { archived: !!chat.conversationArchived } : {}),
       });
+      subscribePresence(chat.id);
     }
   });
 
@@ -269,6 +293,7 @@ async function connect() {
         ...(typeof chat.unreadCount === "number" ? { unread: chat.unreadCount } : {}),
         ...(chat.conversationArchived != null ? { archived: !!chat.conversationArchived } : {}),
       });
+      subscribePresence(chat.id);
     }
   });
 
@@ -283,6 +308,7 @@ async function connect() {
         ...(typeof chat.unreadCount === "number" ? { unread: chat.unreadCount } : {}),
         ...(chat.conversationArchived != null ? { archived: !!chat.conversationArchived } : {}),
       });
+      subscribePresence(chat.id);
     }
     const sorted = [...(histMsgs ?? [])].sort(
       (a, b) => Number(a.messageTimestamp ?? 0) - Number(b.messageTimestamp ?? 0),
@@ -296,6 +322,7 @@ async function connect() {
 
   sock.ev.on("messages.upsert", ({ messages, type }) => {
     for (const raw of messages) {
+      subscribePresence(raw.key?.remoteJid);
       const reaction = reactionOf(raw);
       if (reaction?.targetId) {
         const targetId = `${raw.key.remoteJid}:${reaction.targetId}`;
@@ -346,21 +373,20 @@ async function connect() {
     }
   });
 
-  sock.ev.on("presence.update", ({ id, presences }) => {
-    for (const presence of Object.values(presences ?? {})) {
-      if (presence.lastKnownPresence === "composing" || presence.lastKnownPresence === "paused") {
-        broadcast({
-          type: "typing",
-          conversationId: `${PROVIDER_ID}:${id}`,
-          typing: presence.lastKnownPresence === "composing",
-        });
-      }
+  sock.ev.on("presence.update", (update) => {
+    for (const t of presenceTypingOf(update)) {
+      broadcast({
+        type: "typing",
+        conversationId: `${PROVIDER_ID}:${t.externalId}`,
+        typing: t.typing,
+      });
     }
   });
 
   sock.ev.on("groups.update", (updates) => {
     for (const group of updates) {
       if (group.id) rememberChat(group.id, { title: group.subject ?? chats.get(group.id)?.title });
+      if (group.id) subscribePresence(group.id);
     }
   });
 }
@@ -372,9 +398,110 @@ function requireSock() {
   return sock;
 }
 
+// voiceNotes: o handler de envio aceita kind="voice" — ogg/opus vai direto
+// como push-to-talk; webm/opus do MediaRecorder (e outros formatos) tentam
+// transcodificar para ogg/opus via ffmpeg quando ele existe no PATH; sem
+// ffmpeg, ou se a transcodificação falhar, a nota cai para áudio normal
+// tocável (ptt:false) em vez de falhar o envio. A lista servida soma a
+// capability à de normalize.mjs (com dedupe caso ela já lá esteja).
+const SERVER_CAPABILITIES = CAPABILITIES.includes("voiceNotes")
+  ? [...CAPABILITIES]
+  : [...CAPABILITIES, "voiceNotes"];
+
+let ffmpegCache = null; // null = ainda não sondado; boolean depois da 1.ª sonda
+function ffmpegAvailable() {
+  if (ffmpegCache !== null) return ffmpegCache;
+  try {
+    const r = spawnSync("ffmpeg", ["-version"], {
+      encoding: "utf8",
+      timeout: 5_000,
+      windowsHide: true,
+      maxBuffer: 64 * 1024,
+    });
+    ffmpegCache = !r.error && r.status === 0;
+  } catch {
+    ffmpegCache = false;
+  }
+  return ffmpegCache;
+}
+
+const FFMPEG_TIMEOUT_MS = 30_000;
+
+/** Transcodifica áudio (ex.: webm/opus) para ogg/opus. Buffer ou null — nunca lança. */
+async function transcodeVoiceToOggOpus(buffer, mime = "") {
+  if (!ffmpegAvailable()) return null;
+  const ext = /webm/i.test(mime)
+    ? "webm"
+    : /mp4|m4a|aac/i.test(mime)
+      ? "m4a"
+      : /wav/i.test(mime)
+        ? "wav"
+        : /ogg/i.test(mime)
+          ? "ogg"
+          : "bin";
+  const stamp = `strawberry-voice-${randomUUID()}`;
+  const inPath = path.join(tmpdir(), `${stamp}-in.${ext}`);
+  const outPath = path.join(tmpdir(), `${stamp}-out.ogg`);
+  try {
+    writeFileSync(inPath, buffer);
+    return await new Promise((resolve) => {
+      let settled = false;
+      const done = (value) => {
+        if (!settled) {
+          settled = true;
+          resolve(value);
+        }
+      };
+      let child;
+      try {
+        child = spawn(
+          "ffmpeg",
+          ["-y", "-i", inPath, "-vn", "-c:a", "libopus", "-b:a", "32k", "-application", "voip", outPath],
+          { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] },
+        );
+      } catch {
+        return done(null);
+      }
+      let stderr = "";
+      child.stderr?.on("data", (c) => {
+        stderr = `${stderr}${c}`.slice(-2048);
+      });
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch { /* noop */ }
+        console.error(`[whatsapp] voice: ffmpeg excedeu ${FFMPEG_TIMEOUT_MS}ms — a desistir da transcodificação`);
+        done(null);
+      }, FFMPEG_TIMEOUT_MS);
+      child.on("error", () => {
+        clearTimeout(timer);
+        done(null);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (code !== 0) {
+          console.error(`[whatsapp] voice: ffmpeg falhou (código ${code}): ${stderr.trim().split("\n").pop() ?? ""}`);
+          return done(null);
+        }
+        try {
+          const out = readFileSync(outPath);
+          done(out.length ? out : null);
+        } catch {
+          done(null);
+        }
+      });
+    });
+  } catch {
+    return null;
+  } finally {
+    await rm(inPath, { force: true }).catch(() => {});
+    await rm(outPath, { force: true }).catch(() => {});
+  }
+}
+
 const server = createBridgeServer({
   port: PORT,
-  capabilities: CAPABILITIES,
+  capabilities: SERVER_CAPABILITIES,
   onListen: () => {
     console.log(`[whatsapp] bridge em http://127.0.0.1:${PORT} (sessão: ${SESSION_DIR})`);
   },
@@ -475,13 +602,35 @@ const server = createBridgeServer({
           if (att.kind === "image" || mime.startsWith("image/")) {
             stored = await sendOne({ image: buffer, ...caption }, opts);
           } else if (att.kind === "voice" || att.kind === "audio" || mime.startsWith("audio/")) {
-            // ptt (nota de voz) exige opus/ogg no WhatsApp; outro formato vai
-            // como mensagem de áudio normal — tocável, sem fingir voz.
-            const ptt = att.kind === "voice" && /ogg|opus/i.test(mime);
+            // Nota de voz (kind="voice"): o push-to-talk do WhatsApp exige
+            // ogg/opus. ogg/opus nativo vai direto; webm/opus do
+            // MediaRecorder e outros formatos tentam transcodificar via
+            // ffmpeg; sem ffmpeg ou em caso de falha, a nota sai como áudio
+            // normal tocável (ptt:false) — nunca PTT com formato errado.
+            // kind="audio" mantém-se áudio normal, sem transcodificar.
+            let audioBuffer = buffer;
+            let audioMime = mime;
+            let ptt = false;
+            if (att.kind === "voice") {
+              if (/ogg/i.test(mime) && /opus/i.test(mime)) {
+                ptt = true;
+                console.error(`[whatsapp] voice: push-to-talk nativo (${mime})`);
+              } else {
+                const transcoded = await transcodeVoiceToOggOpus(buffer, mime);
+                if (transcoded?.length) {
+                  audioBuffer = transcoded;
+                  audioMime = "audio/ogg; codecs=opus";
+                  ptt = true;
+                  console.error(`[whatsapp] voice: ${mime} transcodificado para ogg/opus via ffmpeg — push-to-talk`);
+                } else {
+                  console.error(`[whatsapp] voice: sem ffmpeg ou transcodificação falhou para ${mime} — a enviar como áudio normal (ptt:false)`);
+                }
+              }
+            }
             stored = await sendOne(
               {
-                audio: buffer,
-                mimetype: mime,
+                audio: audioBuffer,
+                mimetype: audioMime,
                 ptt,
                 ...(att.durationMs ? { seconds: Math.round(att.durationMs / 1000) } : {}),
               },
@@ -532,6 +681,21 @@ const server = createBridgeServer({
         .map((id) => index.get(String(id))?.waKey)
         .filter(Boolean);
       if (keys.length) await s.readMessages(keys);
+    },
+    // Bridge v1.2: typing de saída. Baileys `sendPresenceUpdate`:
+    // "composing" começa o indicador, "paused" para-o (o indicador
+    // upstream expira em ~10s; a app refresca/parar explicitamente).
+    // Fire-and-forget por contrato: falha só é registada, nunca
+    // transforma escrever numa ação que falha (a app engole de qualquer
+    // forma). `conversationId` aqui é o externo (o JID).
+    typing: async ({ conversationId, typing }) => {
+      const s = requireSock();
+      if (!conversationId) return;
+      try {
+        await s.sendPresenceUpdate(typing ? "composing" : "paused", conversationId);
+      } catch (err) {
+        console.error("[whatsapp] sendPresenceUpdate falhou:", err?.message ?? err);
+      }
     },
   },
 });

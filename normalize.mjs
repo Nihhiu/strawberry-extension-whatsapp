@@ -8,6 +8,7 @@ export const PLATFORM_NAME = "WhatsApp";
 export const CAPABILITIES = [
   "sendText",
   "media",
+  "voiceNotes",
   "reactions",
   "reply",
   "edit",
@@ -124,6 +125,28 @@ export function mapStatus(status) {
     default:
       return "failed";
   }
+}
+
+/**
+ * Update de presença do Baileys (`presence.update`: {id: jid da conversa,
+ * presences: {jid do participante: {lastKnownPresence}}}) -> lista com no
+ * máximo um evento de typing por conversa: [{externalId, typing}] ou [].
+ * O servidor só emite para conversas subscritas (`sock.presenceSubscribe`);
+ * sem subscrição o WhatsApp não envia nada. `composing`/`recording` contam
+ * como a escrever; `paused`/`available` (parar de escrever chega muitas
+ * vezes como `available`, não `paused`) contam como parou. Em lote (grupo),
+ * alguém a escrever vence quem parou.
+ */
+export function presenceTypingOf(update = {}) {
+  const externalId = update?.id ?? "";
+  if (!externalId || externalId === "status@broadcast") return [];
+  let typing = null;
+  for (const presence of Object.values(update.presences ?? {})) {
+    const state = presence?.lastKnownPresence;
+    if (state === "composing" || state === "recording") typing = true;
+    else if ((state === "paused" || state === "available") && typing === null) typing = false;
+  }
+  return typing === null ? [] : [{ externalId, typing }];
 }
 
 /**

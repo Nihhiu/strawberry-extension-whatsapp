@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 
-const { normalizeBaileysMessage, extractContent, reactionOf, mapStatus, isGroupJid } =
+const { normalizeBaileysMessage, extractContent, reactionOf, mapStatus, isGroupJid, presenceTypingOf, CAPABILITIES } =
   await import("./normalize.mjs");
 
 const ME = "351910000000@s.whatsapp.net";
@@ -70,6 +70,34 @@ assert.equal(ptt.message.attachments[0].kind, "voice");
 assert.equal(ptt.message.attachments[0].durationMs, 7000);
 assert.equal(ptt.message.attachments[0].mimeType, "audio/ogg; codecs=opus");
 
+// 3c. Presença -> typing (Bridge v1.6): composing/recording começam,
+// paused/available param; em grupo alguém a escrever vence.
+assert.deepEqual(
+  presenceTypingOf({ id: ANA, presences: { [ANA]: { lastKnownPresence: "composing" } } }),
+  [{ externalId: ANA, typing: true }],
+);
+assert.deepEqual(
+  presenceTypingOf({ id: ANA, presences: { [ANA]: { lastKnownPresence: "recording" } } }),
+  [{ externalId: ANA, typing: true }],
+);
+assert.deepEqual(
+  presenceTypingOf({ id: ANA, presences: { [ANA]: { lastKnownPresence: "available" } } }),
+  [{ externalId: ANA, typing: false }],
+);
+assert.deepEqual(
+  presenceTypingOf({
+    id: GROUP,
+    presences: {
+      [ANA]: { lastKnownPresence: "paused" },
+      [ME]: { lastKnownPresence: "composing" },
+    },
+  }),
+  [{ externalId: GROUP, typing: true }],
+);
+assert.deepEqual(presenceTypingOf({ id: "status@broadcast", presences: { [ANA]: { lastKnownPresence: "composing" } } }), []);
+assert.deepEqual(presenceTypingOf({ id: ANA, presences: { [ANA]: { lastKnownPresence: "unavailable" } } }), []);
+assert.ok(CAPABILITIES.includes("voiceNotes"), "capabilities declara voiceNotes");
+
 // 4. Edição (protocolMessage) -> texto novo + editedOfId
 const editInner = extractContent({
   protocolMessage: {
@@ -129,6 +157,8 @@ try {
   assert.ok(caps.capabilities.includes("sendText") && caps.capabilities.includes("edit"));
   assert.ok(caps.capabilities.includes("delete"), "capabilities inclui delete (v1.2)");
   assert.ok(caps.capabilities.includes("readReceipts"), "capabilities inclui readReceipts (v1.4)");
+  assert.ok(caps.capabilities.includes("typing"), "capabilities inclui typing (v1.2)");
+  assert.ok(caps.capabilities.includes("voiceNotes"), "capabilities inclui voiceNotes (v1.6)");
   // Delete remoto roteado até ao handler: offline deve falhar no handler (409
   // "não está ligado"), não 404/501 de rota ausente.
   const delRes = await fetch(`${base}/messages/delete`, {
@@ -148,6 +178,13 @@ try {
     }),
   });
   assert.equal(readRes.status, 409);
+  // v1.6: typing de saída roteado até ao handler (409 offline, não 501).
+  const typingRes = await fetch(`${base}/messages/typing`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ conversationId: ANA, typing: true }),
+  });
+  assert.equal(typingRes.status, 409);
 } finally {
   child.kill();
 }
