@@ -1,0 +1,21 @@
+{
+  "name": "strawberry-extension-whatsapp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "WhatsApp extension for Strawberry — Baileys bridge (Bridge v1.1, port 8791).",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test.mjs",
+    "bundle": "esbuild server.mjs --bundle --platform=node --format=esm --target=node20 --outfile=build/server.mjs",
+    "postbundle": "node scripts/embed-wasm.mjs"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.0.0",
+    "pino": "^9.0.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
