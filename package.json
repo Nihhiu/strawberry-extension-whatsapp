@@ -1,6 +1,6 @@
 {
   "name": "strawberry-extension-whatsapp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "WhatsApp extension for Strawberry — Baileys bridge (Bridge v1.1, port 8791).",
