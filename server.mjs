@@ -168,10 +168,14 @@ function applyNormalized(norm, { silent = false, fromHistory = false } = {}) {
   } else {
     list.push(message);
     storeChatMessages(externalId, list);
+    // Atividade = timestamp real da mensagem (também no histórico importado);
+    // nunca `Date.now()`, senão conversas antigas passam por recentes.
+    const prevChat = chats.get(externalId) ?? rememberChat(externalId);
+    const messageTs = typeof message.ts === "number" && Number.isFinite(message.ts) ? message.ts : 0;
     rememberChat(externalId, {
-      ts: Math.max(Date.now(), rememberChat(externalId).ts),
+      ts: Math.max(messageTs, prevChat.ts ?? 0),
       preview: message.text,
-      ...(message.side === "in" && !fromHistory ? { unread: (chats.get(externalId)?.unread ?? 0) + 1 } : {}),
+      ...(message.side === "in" && !fromHistory ? { unread: (prevChat.unread ?? 0) + 1 } : {}),
     });
     if (!silent) broadcast({ type: "message.created", conversationId: message.conversationId, message });
   }
@@ -556,8 +560,15 @@ const server = createBridgeServer({
     conversations: async () => {
       if (authState.state !== "logged_in") return [];
       return [...chats.entries()]
-        .map(([jid, chat]) =>
-          buildConversation({
+        .map(([jid, chat]) => {
+          // Atividade real = maior `ts` das mensagens conhecidas; `chat.ts`
+          // pode estar inflacionado por importações antigas (ou ser 0 quando
+          // ainda não há mensagens). Sem mensagens, vale o que o chat tiver.
+          let latestTs = 0;
+          for (const m of messagesByChat.get(jid) ?? []) {
+            if (typeof m.ts === "number" && Number.isFinite(m.ts) && m.ts > latestTs) latestTs = m.ts;
+          }
+          return buildConversation({
             providerId: PROVIDER_ID,
             externalId: jid,
             platformId: "whatsapp",
@@ -566,11 +577,11 @@ const server = createBridgeServer({
             kind: isGroupJid(jid) ? "group" : "dm",
             unread: chat.unread || 0,
             archived: !!chat.archived,
-            ts: chat.ts || Date.now(),
+            ts: latestTs || chat.ts || 0,
             preview: chat.preview,
             encryptionNote: "E2EE WhatsApp",
-          }),
-        )
+          });
+        })
         .sort((a, b) => b.sortKey - a.sortKey);
     },
     messages: async (externalId) => messagesByChat.get(externalId) ?? [],

@@ -55,7 +55,9 @@ export function attachmentOf(message = {}) {
           ? media.ptt
             ? "voice"
             : "audio"
-          : "file";
+          : kind === "video"
+            ? "video"
+            : "file";
     return {
       name: media.fileName ?? `${kind} WhatsApp`,
       meta: formatAttachmentMeta(contentType, media.fileLength),
