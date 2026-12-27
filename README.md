@@ -16,6 +16,15 @@ licensed under **GPL-3.0** (see `LICENSE`).
 - Chats and groups, real-time messages, text sending, attachments with bytes
   (image, audio/voice, video, document), edit, delete, reactions, replies,
   typing and read receipts, per the bridge protocol.
+- Contacts and groups in **New Message**: address-book contacts
+  (`contacts.upsert`/`contacts.update`, app-state snapshot) and all
+  participating groups are listed as zero-activity conversations (never in the
+  Inbox), so a chat can be started with anyone without cluttering the Inbox.
+  LID↔PN aliases are resolved locally to avoid duplicates and show real names.
+- Profile photos: fetched in the background via Baileys `profilePictureUrl`
+  (preview URL), cached under `session/media/` and served through `/media/avatar-…`
+  (`getMedia`). Contacts/groups without a visible photo (privacy or none) fall
+  back to initials. LID↔PN aliases are tried before giving up.
 - History: whatever WhatsApp syncs on login (`messaging-history.set`);
   no deep per-conversation backfill.
 - Unofficial client: there is a low but real risk that WhatsApp restricts your

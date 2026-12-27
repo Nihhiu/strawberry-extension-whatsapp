@@ -25,9 +25,127 @@
 // canal local do supervisor Rust e ignora o token. Token NÃO dá TLS:
 // para sair de localhost, mete a bridge atrás de HTTPS/reverse-proxy ou
 // de uma rede privada (ex.: Tailscale).
+//
+// Bridge v1.7 (aditivo): /capabilities (HTTP e stdio) anuncia protocol
+// "bridge/1.7" e features (messages.page, media.file); GET .../messages e o
+// método stdio "messages" aceitam limit/before e devolvem { messages,
+// hasMore, nextCursor? } (sem parâmetros mantêm o array nu legado);
+// getMediaFile escreve a media em <SESSION_DIR>/media/ e devolve o caminho
+// relativo (sem base64 no stdio); getMedia inline é limitado por
+// STRAWBERRY_MEDIA_INLINE_MAX_BYTES (8 MiB por omissão, 413 acima).
 
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+// Bridge v1.7: paginação de mensagens, transporte de media por ficheiro
+// (getMediaFile) e limites para o getMedia inline (protege o canal stdio).
+const MESSAGES_PAGE_DEFAULT_LIMIT = 50;
+const MESSAGES_PAGE_MAX_LIMIT = 200;
+const MEDIA_FILE_MAX_BYTES = 256 * 1024 * 1024;
+const MEDIA_INLINE_MAX_DEFAULT_BYTES = 8 * 1024 * 1024;
+const MEDIA_EXT_BY_CONTENT_TYPE = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/svg+xml": "svg",
+  "video/mp4": "mp4",
+  "video/webm": "webm",
+  "audio/mpeg": "mp3",
+  "audio/ogg": "ogg",
+  "audio/mp4": "m4a",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "application/pdf": "pdf",
+};
+
+function mediaInlineMaxBytes() {
+  const raw = process.env.STRAWBERRY_MEDIA_INLINE_MAX_BYTES;
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const n = Number(raw.trim());
+    if (n > 0) return n;
+  }
+  return MEDIA_INLINE_MAX_DEFAULT_BYTES;
+}
+
+function sessionDir() {
+  return process.env.STRAWBERRY_SESSION_DIR || path.join(tmpdir(), "strawberry-bridge-media");
+}
+
+function parseMessageLimit(raw) {
+  if (raw === undefined || raw === null) return MESSAGES_PAGE_DEFAULT_LIMIT;
+  let n;
+  if (typeof raw === "number") n = raw;
+  else if (typeof raw === "string" && /^\d+$/.test(raw.trim())) n = Number(raw.trim());
+  else throw new BridgeError("limit inválido", 400);
+  if (!Number.isInteger(n) || n <= 0) throw new BridgeError("limit inválido", 400);
+  return Math.min(n, MESSAGES_PAGE_MAX_LIMIT);
+}
+
+// list é Message[] ascendente. Sem limit nem before devolve a lista intacta
+// (comportamento legado, array nu). Caso contrário devolve uma página.
+function paginateMessages(list, params = {}) {
+  const arr = Array.isArray(list) ? list : [];
+  const hasLimit = params.limit !== undefined && params.limit !== null;
+  const hasBefore = params.before !== undefined && params.before !== null;
+  if (!hasLimit && !hasBefore) return arr;
+  const limit = parseMessageLimit(params.limit);
+  let end = arr.length;
+  if (typeof params.before === "string" && params.before.length > 0) {
+    const idx = arr.findIndex((m) => m && m.id === params.before);
+    if (idx < 0) throw new BridgeError("cursor inválido", 410);
+    end = idx;
+  }
+  const start = Math.max(0, end - limit);
+  const messages = arr.slice(start, end);
+  const hasMore = start > 0;
+  return {
+    messages,
+    hasMore,
+    ...(hasMore && messages.length ? { nextCursor: messages[0].id } : {}),
+    total: arr.length,
+  };
+}
+
+function mediaExtension(contentType, filename) {
+  const mime = String(contentType ?? "").split(";")[0].trim().toLowerCase();
+  if (MEDIA_EXT_BY_CONTENT_TYPE[mime]) return MEDIA_EXT_BY_CONTENT_TYPE[mime];
+  if (typeof filename === "string") {
+    const m = /\.([A-Za-z0-9]{1,10})$/.exec(filename);
+    if (m) return m[1].toLowerCase();
+  }
+  return "bin";
+}
+
+function servedMediaFileName(id, contentType, filename) {
+  const rawId = String(id ?? "");
+  const safe = rawId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "media";
+  const hash = createHash("sha1").update(rawId).digest("hex").slice(0, 8);
+  return `served-${safe}-${hash}.${mediaExtension(contentType, filename)}`;
+}
+
+// Normaliza a saída dos handlers getMedia: { buffer, contentType, filename? }.
+// null quando não há handler, resultado ou bytes.
+async function resolveGetMedia(handlers, id) {
+  if (!handlers || typeof handlers.getMedia !== "function") return null;
+  const media = await handlers.getMedia(id, null);
+  if (!media) return null;
+  const buffer = Buffer.isBuffer(media.buffer)
+    ? media.buffer
+    : media.dataBase64
+      ? Buffer.from(media.dataBase64, "base64")
+      : null;
+  if (!buffer || buffer.length === 0) return null;
+  return {
+    buffer,
+    contentType: media.contentType ?? "application/octet-stream",
+    ...(media.filename ? { filename: media.filename } : {}),
+  };
+}
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -100,6 +218,60 @@ export function createBridgeServer({ port, capabilities, handlers, onListen, tra
   // M3a: token só tem efeito no transporte HTTP (ver cabeçalho do módulo).
   const authToken = process.env.STRAWBERRY_BRIDGE_TOKEN || token || null;
 
+  // Bridge v1.7: protocolo e features anunciados tanto em stdio como em HTTP.
+  function capabilitiesPayload() {
+    const features = [
+      "messages.page",
+      ...(typeof handlers.getMedia === "function" || typeof handlers.getMediaFile === "function"
+        ? ["media.file"]
+        : []),
+    ];
+    return { capabilities, protocol: "bridge/1.7", features };
+  }
+
+  async function loadMessages(conversationId) {
+    return typeof handlers.messages === "function" ? handlers.messages(conversationId) : [];
+  }
+
+  async function fileForMedia(id) {
+    if (typeof handlers.getMedia !== "function") throw new BridgeError("media não encontrada", 404);
+    const media = await resolveGetMedia(handlers, id);
+    if (!media) throw new BridgeError("media não encontrada", 404);
+    const { buffer, contentType } = media;
+    if (buffer.length > MEDIA_FILE_MAX_BYTES) throw new BridgeError("media demasiado grande", 413);
+    const dir = path.join(sessionDir(), "media");
+    mkdirSync(dir, { recursive: true });
+    const fileName = servedMediaFileName(id, contentType, media.filename);
+    const dest = path.join(dir, fileName);
+    let upToDate = false;
+    if (existsSync(dest)) {
+      try {
+        upToDate = statSync(dest).size === buffer.length;
+      } catch {
+        upToDate = false;
+      }
+    }
+    if (!upToDate) {
+      const tmp = path.join(
+        dir,
+        `.${fileName}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+      );
+      writeFileSync(tmp, buffer);
+      try {
+        renameSync(tmp, dest);
+      } catch (err) {
+        try { unlinkSync(tmp); } catch { /* noop */ }
+        throw err;
+      }
+    }
+    return {
+      path: `media/${fileName}`,
+      contentType,
+      sizeBytes: buffer.length,
+      ...(media.filename ? { filename: media.filename } : {}),
+    };
+  }
+
   function authorized(req, url) {
     if (!authToken) return true;
     const header = req.headers.authorization ?? "";
@@ -130,11 +302,17 @@ export function createBridgeServer({ port, capabilities, handlers, onListen, tra
       case "health":
         return { ok: true };
       case "capabilities":
-        return { capabilities };
+        return capabilitiesPayload();
       case "conversations":
         return handlers.conversations();
-      case "messages":
-        return handlers.messages(params.conversationId);
+      case "messages": {
+        const q = params ?? {};
+        const wantsPage =
+          (q.limit !== undefined && q.limit !== null) || (q.before !== undefined && q.before !== null);
+        const list = await loadMessages(q.conversationId);
+        if (!wantsPage) return list;
+        return paginateMessages(list, q);
+      }
       case "send":
         return handlers.send(params);
       case "edit":
@@ -163,20 +341,19 @@ export function createBridgeServer({ port, capabilities, handlers, onListen, tra
         return handlers.hide(params);
       case "getMedia": {
         if (typeof handlers.getMedia !== "function") throw new BridgeError("media não suportado nesta bridge", 404);
-        const media = await handlers.getMedia(params.id, null);
+        const media = await resolveGetMedia(handlers, params.id);
         if (!media) throw new BridgeError(`media not found: ${params.id}`, 404);
-        const buffer = Buffer.isBuffer(media.buffer)
-          ? media.buffer
-          : media.dataBase64
-            ? Buffer.from(media.dataBase64, "base64")
-            : null;
-        if (!buffer) throw new BridgeError("media not found", 404);
+        if (media.buffer.length > mediaInlineMaxBytes()) {
+          throw new BridgeError("media demasiado grande para getMedia inline; usa getMediaFile", 413);
+        }
         return {
-          contentType: media.contentType ?? "application/octet-stream",
+          contentType: media.contentType,
           ...(media.filename ? { filename: media.filename } : {}),
-          dataBase64: buffer.toString("base64"),
+          dataBase64: media.buffer.toString("base64"),
         };
       }
+      case "getMediaFile":
+        return fileForMedia(params.id);
       case "authStatus":
         if (!handlers.auth) throw new BridgeError("not found: auth", 404);
         return handlers.auth.status();
@@ -214,14 +391,27 @@ export function createBridgeServer({ port, capabilities, handlers, onListen, tra
       if (!authorized(req, url))
         return sendJson(res, 401, { error: "não autorizado: token da bridge em falta ou inválido" });
       if (path === "/capabilities" && req.method === "GET")
-        return sendJson(res, 200, { capabilities });
+        return sendJson(res, 200, capabilitiesPayload());
 
       if (path === "/conversations" && req.method === "GET")
         return sendJson(res, 200, await handlers.conversations());
 
       const messagesMatch = path.match(/^\/conversations\/([^/]+)\/messages$/);
-      if (messagesMatch && req.method === "GET")
-        return sendJson(res, 200, await handlers.messages(decodeURIComponent(messagesMatch[1])));
+      if (messagesMatch && req.method === "GET") {
+        const conversationId = decodeURIComponent(messagesMatch[1]);
+        const hasLimit = url.searchParams.has("limit");
+        const hasBefore = url.searchParams.has("before");
+        const list = await loadMessages(conversationId);
+        if (!hasLimit && !hasBefore) return sendJson(res, 200, list);
+        return sendJson(
+          res,
+          200,
+          paginateMessages(list, {
+            ...(hasLimit ? { limit: url.searchParams.get("limit") } : {}),
+            ...(hasBefore ? { before: url.searchParams.get("before") } : {}),
+          }),
+        );
+      }
 
       const searchMatch = path.match(/^\/conversations\/([^/]+)\/messages\/search$/);
       if (searchMatch && req.method === "GET") {

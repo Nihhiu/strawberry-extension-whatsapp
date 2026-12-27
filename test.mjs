@@ -2,9 +2,26 @@
 // Correr: node test.mjs   (não liga ao WhatsApp nem precisa de QR)
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
-const { normalizeBaileysMessage, extractContent, reactionOf, mapStatus, isGroupJid, presenceTypingOf, CAPABILITIES } =
-  await import("./normalize.mjs");
+const {
+  normalizeBaileysMessage,
+  extractContent,
+  reactionOf,
+  mapStatus,
+  isGroupJid,
+  presenceTypingOf,
+  CAPABILITIES,
+  bareJid,
+  contactDisplayName,
+  conversationTitle,
+  isFallbackTitle,
+  isLidJid,
+  isPnJid,
+} = await import("./normalize.mjs");
+const { initialsOf, sniffImageMime, avatarHash, buildConversation, buildMessage } = await import("./common/normalize.mjs");
 
 const ME = "351910000000@s.whatsapp.net";
 const ANA = "351920000000@s.whatsapp.net";
@@ -39,6 +56,116 @@ const grp = normalizeBaileysMessage(
 );
 assert.equal(grp.message.text, "reunião às 15h");
 assert.equal(grp.replyWaId, "W1");
+assert.equal(grp.message.authorName, "Ana Martins");
+assert.equal(grp.message.authorId, ANA);
+
+// 2b. Grupo sem pushName: nunca usar o título do grupo como nome do autor;
+// cai para o nome resolvido (authorNameFor) ou para o número do participante.
+const grpNoPush = normalizeBaileysMessage(
+  {
+    key: { remoteJid: GROUP, fromMe: false, id: "W2b", participant: ANA },
+    messageTimestamp: ts + 90,
+    message: { conversation: "sem push" },
+  },
+  { myJid: ME, chatTitle: "Grupo WhatsApp" },
+);
+assert.equal(grpNoPush.message.authorName, "+351920000000");
+const grpSubject = normalizeBaileysMessage(
+  {
+    key: { remoteJid: GROUP, fromMe: false, id: "W2c", participant: ANA },
+    messageTimestamp: ts + 100,
+    message: { conversation: "com assunto" },
+  },
+  { myJid: ME, chatTitle: "Team4Food25" },
+);
+assert.equal(grpSubject.message.authorName, "+351920000000");
+assert.equal(grpSubject.message.authorId, ANA);
+assert.equal(grpSubject.message.authorName === "Team4Food25", false);
+
+// 2c. Grupo com LID: resolveAuthorJid + authorNameFor alinham o autor com
+// os membros do grupo (authorId = id do membro).
+const LID = "90508164620523@lid";
+const grpResolved = normalizeBaileysMessage(
+  {
+    key: { remoteJid: GROUP, fromMe: false, id: "W2d", participant: `${LID.split("@")[0]}:4@lid` },
+    messageTimestamp: ts + 110,
+    message: { conversation: "com nome resolvido" },
+  },
+  {
+    myJid: ME,
+    chatTitle: "Team4Food25",
+    resolveAuthorJid: (jid) => (isLidJid(jid) ? ANA : bareJid(jid)),
+    authorNameFor: () => "Ana Martins",
+  },
+);
+assert.equal(grpResolved.message.authorId, ANA);
+assert.equal(grpResolved.message.authorName, "Ana Martins");
+
+// 2d. Mensagem enviada por mim num grupo: authorId = meu jid canónico.
+const grpMe = normalizeBaileysMessage(
+  {
+    key: { remoteJid: GROUP, fromMe: true, id: "W2e", participant: ME },
+    messageTimestamp: ts + 120,
+    message: { conversation: "minha" },
+  },
+  { myJid: ME, chatTitle: "Team4Food25" },
+);
+assert.equal(grpMe.message.side, "out");
+assert.equal(grpMe.message.authorId, ME);
+
+// 2e. common/normalize: buildConversation/buildMessage preservam campos de grupo.
+const MEMBERS = [
+  { id: ANA, name: "Ana Martins", initials: "AM", tone: "peach", role: "member" },
+  { id: ME, name: "Eu", initials: "E", tone: "sky", role: "owner", isSelf: true },
+];
+const convGroup = buildConversation({
+  providerId: "com.strawberry.whatsapp",
+  externalId: GROUP,
+  platformId: "whatsapp",
+  platformName: "WhatsApp",
+  title: "Team4Food25",
+  kind: "group",
+  ts: ts * 1000,
+  preview: "Ana: olá",
+  members: MEMBERS,
+  description: "Equipa",
+});
+assert.deepEqual(convGroup.members, MEMBERS);
+assert.equal(convGroup.description, "Equipa");
+const convDm = buildConversation({
+  providerId: "com.strawberry.whatsapp",
+  externalId: ANA,
+  platformId: "whatsapp",
+  platformName: "WhatsApp",
+  title: "Ana Martins",
+  ts: ts * 1000,
+  preview: "olá",
+  members: [],
+  description: "",
+});
+assert.equal("members" in convDm, false);
+assert.equal("description" in convDm, false);
+const msgAuthor = buildMessage({
+  id: `${GROUP}:W2`,
+  conversationId: `com.strawberry.whatsapp:${GROUP}`,
+  side: "in",
+  authorName: "Ana Martins",
+  authorId: ANA,
+  text: "olá",
+  ts: ts * 1000,
+  platformName: "WhatsApp",
+});
+assert.equal(msgAuthor.authorId, ANA);
+const msgNoAuthor = buildMessage({
+  id: `${ANA}:W1`,
+  conversationId: `com.strawberry.whatsapp:${ANA}`,
+  side: "in",
+  authorName: "Ana Martins",
+  text: "olá",
+  ts: ts * 1000,
+  platformName: "WhatsApp",
+});
+assert.equal("authorId" in msgNoAuthor, false);
 
 // 3. Enviada por mim (out) com imagem+legenda -> anexo normalizado
 const out = normalizeBaileysMessage(
@@ -51,9 +178,19 @@ const out = normalizeBaileysMessage(
 );
 assert.equal(out.message.side, "out");
 assert.equal(out.message.text, "o mockup");
+const outMediaId = `wa-${avatarHash(`${ANA}:W3`)}`;
 assert.deepEqual(out.message.attachments, [
-  { name: "mockup.png", meta: "PNG · 200 KB", kind: "image", mimeType: "image/png", sizeBytes: 204800 },
+  {
+    name: "mockup.png",
+    meta: "PNG · 200 KB",
+    kind: "image",
+    mimeType: "image/png",
+    sizeBytes: 204800,
+    id: outMediaId,
+    url: `/media/${outMediaId}`,
+  },
 ]);
+assert.match(outMediaId, /^wa-[a-z0-9]+$/, "id de media seguro para URL/RPC");
 
 // 3b. Áudio push-to-talk (ptt) -> kind voice + durationMs (Bridge v1.2)
 const ptt = normalizeBaileysMessage(
@@ -69,20 +206,63 @@ const ptt = normalizeBaileysMessage(
 assert.equal(ptt.message.attachments[0].kind, "voice");
 assert.equal(ptt.message.attachments[0].durationMs, 7000);
 assert.equal(ptt.message.attachments[0].mimeType, "audio/ogg; codecs=opus");
+assert.equal(ptt.message.attachments[0].url, `/media/${encodeURIComponent(ptt.message.attachments[0].id)}`);
+
+// 3d. Sticker (webp -> imagem) e vídeo recebidos: id/url para o getMedia e
+// dimensões para a app calcular o aspeto antes de os bytes chegarem.
+const sticker = normalizeBaileysMessage(
+  {
+    key: { remoteJid: GROUP, fromMe: false, id: "W5", participant: ANA },
+    messageTimestamp: ts + 200,
+    message: { stickerMessage: { mimetype: "image/webp", fileLength: 9999, width: 512, height: 512 } },
+  },
+  { myJid: ME },
+);
+assert.equal(sticker.message.attachments[0].kind, "sticker");
+assert.equal(sticker.message.attachments[0].mimeType, "image/webp");
+assert.equal(sticker.message.attachments[0].width, 512);
+assert.equal(sticker.message.attachments[0].height, 512);
+const stickerId = `wa-${avatarHash(`${GROUP}:W5`)}`;
+assert.equal(sticker.message.attachments[0].id, stickerId);
+assert.equal(sticker.message.attachments[0].url, `/media/${stickerId}`);
+
+const video = normalizeBaileysMessage(
+  {
+    key: { remoteJid: ANA, fromMe: false, id: "W6" },
+    messageTimestamp: ts + 240,
+    message: {
+      videoMessage: { mimetype: "video/mp4", fileLength: 1048576, width: 1280, height: 720, caption: "clipe", seconds: 12 },
+    },
+  },
+  { myJid: ME },
+);
+assert.equal(video.message.text, "clipe");
+assert.equal(video.message.attachments[0].kind, "video");
+assert.equal(video.message.attachments[0].mimeType, "video/mp4");
+assert.equal(video.message.attachments[0].sizeBytes, 1048576);
+assert.equal(video.message.attachments[0].durationMs, 12000);
+assert.equal(video.message.attachments[0].width, 1280);
+assert.equal(video.message.attachments[0].height, 720);
+assert.equal(video.message.attachments[0].id, `wa-${avatarHash(`${ANA}:W6`)}`);
+assert.equal(
+  video.message.attachments[0].url,
+  `/media/${encodeURIComponent(video.message.attachments[0].id)}`,
+);
 
 // 3c. Presença -> typing (Bridge v1.6): composing/recording começam,
-// paused/available param; em grupo alguém a escrever vence.
+// paused/available param; em grupo cada participante tem o seu evento (para a
+// app atribuir quem está a escrever, sem um STOP alheio apagar outro).
 assert.deepEqual(
   presenceTypingOf({ id: ANA, presences: { [ANA]: { lastKnownPresence: "composing" } } }),
-  [{ externalId: ANA, typing: true }],
+  [{ externalId: ANA, typing: true, authorId: ANA }],
 );
 assert.deepEqual(
   presenceTypingOf({ id: ANA, presences: { [ANA]: { lastKnownPresence: "recording" } } }),
-  [{ externalId: ANA, typing: true }],
+  [{ externalId: ANA, typing: true, authorId: ANA }],
 );
 assert.deepEqual(
   presenceTypingOf({ id: ANA, presences: { [ANA]: { lastKnownPresence: "available" } } }),
-  [{ externalId: ANA, typing: false }],
+  [{ externalId: ANA, typing: false, authorId: ANA }],
 );
 assert.deepEqual(
   presenceTypingOf({
@@ -92,7 +272,10 @@ assert.deepEqual(
       [ME]: { lastKnownPresence: "composing" },
     },
   }),
-  [{ externalId: GROUP, typing: true }],
+  [
+    { externalId: GROUP, typing: false, authorId: ANA },
+    { externalId: GROUP, typing: true, authorId: ME },
+  ],
 );
 assert.deepEqual(presenceTypingOf({ id: "status@broadcast", presences: { [ANA]: { lastKnownPresence: "composing" } } }), []);
 assert.deepEqual(presenceTypingOf({ id: ANA, presences: { [ANA]: { lastKnownPresence: "unavailable" } } }), []);
@@ -128,6 +311,91 @@ assert.equal(
 );
 assert.equal(mapStatus(4), "read");
 assert.equal(mapStatus(3), "delivered");
+
+// 6b. Iniciais nunca partem emojis em surrogates soltos. O bug real
+// ("IT things 😅" -> iniciais "I\uD83D") gerava JSON com \uD83D solto e o
+// serde_json do núcleo rejeitava a resposta inteira de /conversations.
+for (const title of [
+  "IT things 😅",
+  "Famélia Lda. 🐧",
+  "Vigo 🇺🇬",
+  "😅",
+  "Casamento 👰🏽‍♀️ Alexandra Azevedo",
+  "Team4Food25",
+]) {
+  const initials = initialsOf(title);
+  assert.equal(initials.isWellFormed(), true, `iniciais bem formadas para ${title}`);
+  const line = JSON.stringify({ initials });
+  assert.equal(/\\ud[89ab][0-9a-f]{2}(?!\\ud[c-f])/i.test(line), false, `sem surrogate solto no JSON: ${line}`);
+}
+assert.equal(initialsOf("IT things 😅"), "I😅");
+assert.equal(initialsOf("Vigo 🇺🇬"), "V🇺🇬");
+assert.equal(initialsOf("😅"), "😅");
+assert.equal(initialsOf("Sofia Sousa"), "SS");
+assert.equal(initialsOf(""), "?");
+
+// 6c. Nomes/títulos para "New Message": contacto > nome do chat > fallback
+assert.equal(contactDisplayName({ id: ANA, name: " Ana ", notify: "Ana WhatsApp" }), "Ana");
+assert.equal(contactDisplayName({ id: ANA, notify: "Ana WhatsApp" }), "Ana WhatsApp");
+assert.equal(contactDisplayName({ id: ANA, verifiedName: "Ana Lda" }), "Ana Lda");
+assert.equal(contactDisplayName({ id: ANA }), "");
+assert.equal(isFallbackTitle(ANA, "+351920000000"), true);
+assert.equal(isFallbackTitle(ANA, "Contacto WhatsApp"), true);
+assert.equal(isFallbackTitle(ANA, "Ana Martins"), false);
+assert.equal(conversationTitle(ANA, "+351920000000", "Ana Martins"), "Ana Martins");
+assert.equal(conversationTitle(ANA, "Ana no WhatsApp", "Ana Martins"), "Ana Martins");
+assert.equal(conversationTitle(ANA, "Ana no WhatsApp", ""), "Ana no WhatsApp");
+assert.equal(conversationTitle(ANA, "+351920000000", ""), "+351920000000");
+assert.equal(conversationTitle(GROUP, "Team4Food25", ""), "Team4Food25");
+assert.equal(conversationTitle(GROUP, "Grupo WhatsApp", ""), "Grupo WhatsApp");
+assert.equal(conversationTitle("120363429209346203@g.us", "IT things 😅", ""), "IT things 😅");
+assert.equal(bareJid("351920000000:12@s.whatsapp.net"), ANA);
+assert.equal(bareJid("90508164620523:3@lid"), "90508164620523@lid");
+assert.equal(isPnJid(ANA), true);
+assert.equal(isLidJid("90508164620523@lid"), true);
+assert.equal(isLidJid(ANA), false);
+
+// 6d. normalizeBaileysMessage respeita resolveRemoteJid (canonicalização LID->PN)
+const canon = normalizeBaileysMessage(
+  {
+    key: { remoteJid: "90508164620523@lid", fromMe: false, id: "W7" },
+    pushName: "Ana",
+    messageTimestamp: ts,
+    message: { conversation: "olá" },
+  },
+  { resolveRemoteJid: () => ANA, chatTitle: "Ana Martins" },
+);
+assert.equal(canon.externalId, ANA);
+assert.equal(canon.message.conversationId, `com.strawberry.whatsapp:${ANA}`);
+assert.equal(canon.message.id, `${ANA}:W7`);
+// Sem pushName, o autor cai para o título apurado do chat (contacto) e não para o fallback.
+const noPush = normalizeBaileysMessage(
+  { key: { remoteJid: ANA, fromMe: false, id: "W8" }, messageTimestamp: ts, message: { conversation: "oi" } },
+  { chatTitle: "Ana Martins" },
+);
+assert.equal(noPush.message.authorName, "Ana Martins");
+
+// 6e. Fotos de perfil: assinatura de imagem + ids de media seguros/determinísticos
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+const JPG_MAGIC = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]);
+const GIF_MAGIC = Buffer.from("GIF89a", "ascii");
+const WEBP_MAGIC = Buffer.from("RIFF\0\0\0\0WEBP", "ascii");
+assert.equal(sniffImageMime(PNG_MAGIC), "image/png");
+assert.equal(sniffImageMime(JPG_MAGIC), "image/jpeg");
+assert.equal(sniffImageMime(GIF_MAGIC), "image/gif");
+assert.equal(sniffImageMime(WEBP_MAGIC), "image/webp");
+assert.equal(sniffImageMime(Buffer.from("<svg></svg>")), null);
+assert.equal(sniffImageMime(Buffer.alloc(0)), null);
+assert.equal(sniffImageMime(null), null);
+const jidHash = avatarHash(ANA);
+assert.match(jidHash, /^[a-z0-9]+$/);
+assert.equal(jidHash, avatarHash(ANA), "hash determinístico");
+const contentHash = avatarHash(Buffer.from(PNG_MAGIC));
+assert.match(contentHash, /^[a-z0-9]+$/);
+const avatarId = `avatar-${jidHash}-${contentHash}`;
+assert.match(avatarId, /^[A-Za-z0-9._-]+$/, "id de media seguro para URL/RPC");
+assert.notEqual(contentHash, avatarHash(Buffer.from(JPG_MAGIC)));
+assert.notEqual(jidHash, avatarHash(GROUP));
 
 // 7. Boot offline: health + auth logged_out + conversas vazias (sem QR real)
 const PORT = 18791;
@@ -185,8 +453,139 @@ try {
     body: JSON.stringify({ conversationId: ANA, typing: true }),
   });
   assert.equal(typingRes.status, 409);
+  // Media desconhecida: 404 (o getMedia tenta cache/descarga e desiste).
+  const missingMedia = await fetch(`${base}/media/wa-inexistente-000`);
+  assert.equal(missingMedia.status, 404);
 } finally {
   child.kill();
 }
 
-console.log("whatsapp bridge: OK (normalização + boot offline)");
+// 8. Migração de chats LID antigos para o PN canónico: a mesma pessoa não
+// pode aparecer duas vezes (chat antigo PN vinculado + chat LID novo). O
+// arranque funde mensagens/índice/media do LID no chat PN e renomeia LIDs
+// sem chat PN para o respetivo PN.
+const MIG_LID = "218472135053370@lid";
+const MIG_PN = "351930000000@s.whatsapp.net";
+const MIG_PN2 = "351940000000@s.whatsapp.net";
+const onlyLid = "218472135053371@lid";
+const migDir = mkdtempSync(path.join(tmpdir(), "strawberry-wa-mig-"));
+const migFile = path.join(migDir, "bridge-store.json");
+const fixture = {
+  chats: [
+    [MIG_PN, { title: "+351930000000", unread: 1, ts: 1000, preview: "antiga", archived: false }],
+    [MIG_LID, { title: "Contacto WhatsApp", unread: 2, ts: 2000, preview: "[video WhatsApp]", archived: false }],
+    [onlyLid, { title: "Contacto WhatsApp", unread: 0, ts: 3000, preview: "só lid", archived: false }],
+  ],
+  messages: {
+    [MIG_PN]: [
+      {
+        id: `${MIG_PN}:M1`,
+        conversationId: `com.strawberry.whatsapp:${MIG_PN}`,
+        side: "in",
+        authorName: "Sofia",
+        authorId: MIG_PN,
+        text: "antiga",
+        ts: 1000,
+        atLabel: "10:00",
+        status: "read",
+      },
+    ],
+    [MIG_LID]: [
+      {
+        id: `${MIG_LID}:M2`,
+        conversationId: `com.strawberry.whatsapp:${MIG_LID}`,
+        side: "in",
+        authorName: "Sofia",
+        authorId: MIG_LID,
+        text: "[video WhatsApp]",
+        ts: 2000,
+        atLabel: "11:00",
+        status: "read",
+        replyTo: { id: `${MIG_LID}:M1`, author: "Sofia", text: "antiga" },
+      },
+    ],
+    [onlyLid]: [
+      {
+        id: `${onlyLid}:M3`,
+        conversationId: `com.strawberry.whatsapp:${onlyLid}`,
+        side: "in",
+        authorName: "Outra",
+        authorId: onlyLid,
+        text: "só lid",
+        ts: 3000,
+        atLabel: "12:00",
+        status: "read",
+      },
+    ],
+  },
+  contacts: [[MIG_PN, "Sofia"]],
+  aliases: [
+    [MIG_LID, MIG_PN],
+    [onlyLid, MIG_PN2],
+  ],
+  mediaRaw: [
+    [
+      `${MIG_LID}:M2`,
+      { key: { remoteJid: MIG_LID, id: "M2", fromMe: false }, messageBytes: "AA==" },
+    ],
+  ],
+};
+writeFileSync(migFile, JSON.stringify(fixture), "utf8");
+const MIG_PORT = 18792;
+const migChild = spawn("node", ["server.mjs"], {
+  cwd: new URL(".", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
+  env: {
+    ...process.env,
+    PORT: String(MIG_PORT),
+    STRAWBERRY_OFFLINE: "1",
+    STRAWBERRY_SESSION_DIR: migDir,
+  },
+  stdio: ["ignore", "pipe", "pipe"],
+});
+try {
+  const migBase = `http://127.0.0.1:${MIG_PORT}`;
+  let up = false;
+  for (let i = 0; i < 40 && !up; i++) {
+    try {
+      up = (await fetch(`${migBase}/health`)).ok;
+    } catch {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  assert.equal(up, true, "bridge offline de migração não arrancou");
+  const migrated = JSON.parse(readFileSync(migFile, "utf8"));
+  const migratedChats = new Map(migrated.chats);
+  assert.equal(migratedChats.has(MIG_LID), false, "chat LID fundido deixa de existir");
+  assert.equal(migratedChats.has(onlyLid), false, "chat LID sem PN é renomeado");
+  const pnChat = migratedChats.get(MIG_PN);
+  assert.equal(pnChat.preview, "[video WhatsApp]", "pré-visualização do chat LID mais recente");
+  assert.equal(pnChat.ts, 2000);
+  assert.equal(pnChat.unread, 3, "não-lidas dos dois chats somadas");
+  assert.equal(migratedChats.get(MIG_PN2).preview, "só lid");
+  assert.equal(migratedChats.get(MIG_PN2).ts, 3000);
+
+  assert.equal(MIG_LID in migrated.messages, false);
+  assert.equal(onlyLid in migrated.messages, false);
+  const pnMsgs = migrated.messages[MIG_PN];
+  assert.deepEqual(
+    pnMsgs.map((m) => m.id),
+    [`${MIG_PN}:M1`, `${MIG_PN}:M2`],
+    "mensagens ordenadas por ts e com id do chat PN",
+  );
+  const moved = pnMsgs[1];
+  assert.equal(moved.conversationId, `com.strawberry.whatsapp:${MIG_PN}`);
+  assert.equal(moved.authorId, MIG_PN, "authorId LID passa a PN");
+  assert.equal(moved.replyTo.id, `${MIG_PN}:M1`, "citação reescrita para o id PN");
+  assert.deepEqual(
+    migrated.messages[MIG_PN2].map((m) => m.id),
+    [`${MIG_PN2}:M3`],
+  );
+  const mediaKeys = new Map(migrated.mediaRaw);
+  assert.equal(mediaKeys.has(`${MIG_PN}:M2`), true, "mediaRaw reindexado para o id PN");
+  assert.equal(mediaKeys.has(`${MIG_LID}:M2`), false);
+} finally {
+  migChild.kill();
+  rmSync(migDir, { recursive: true, force: true });
+}
+
+console.log("whatsapp bridge: OK (normalização + boot offline + migração LID->PN)");
