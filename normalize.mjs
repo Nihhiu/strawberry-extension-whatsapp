@@ -237,11 +237,20 @@ export function presenceTypingOf(update = {}) {
  * com `Conversation.members[].id`) e o nome cai para contacto/participante
  * antes do fallback do JID. Opcionais: `resolveAuthorJid(jid)` canonicaliza
  * o id do autor (LID->PN, como o servidor faz aos chats) e
- * `authorNameFor(jid)` dá o nome conhecido desse participante.
+ * `authorNameFor(jid)` dá o nome conhecido desse participante e
+ * `selfName` é o nome do perfil do próprio utilizador (NUNCA um nome
+ * inventado / hardcoded, que ficaria persistido no histórico para sempre).
  */
 export function normalizeBaileysMessage(
   raw,
-  { myJid = "", chatTitle = "", resolveRemoteJid, resolveAuthorJid, authorNameFor } = {},
+  {
+    myJid = "",
+    chatTitle = "",
+    selfName = "",
+    resolveRemoteJid,
+    resolveAuthorJid,
+    authorNameFor,
+  } = {},
 ) {
   const key = raw?.key ?? {};
   const originalRemoteJid = key.remoteJid ?? "";
@@ -278,12 +287,18 @@ export function normalizeBaileysMessage(
   if (!authorCandidate) {
     // Só numa DM o título do chat pode ser o nome do autor. Num grupo o
     // título é o nome do GRUPO — nunca serve de nome de remetente.
-    authorCandidate =
-      !inGroup && chatTitle && !isFallbackTitle(remoteJid, chatTitle)
-        ? chatTitle
-        : fallbackTitle(rawAuthor || remoteJid);
+    if (!inGroup && chatTitle && !isFallbackTitle(remoteJid, chatTitle)) {
+      authorCandidate = chatTitle;
+    } else if (inGroup) {
+      const user = userPart(rawAuthor);
+      authorCandidate = user ? `+${user}` : "Participante WhatsApp";
+    } else {
+      authorCandidate = fallbackTitle(rawAuthor || remoteJid);
+    }
   }
-  const authorName = fromMe ? "Marina Silva" : wellFormed(authorCandidate);
+  const authorName = fromMe
+    ? wellFormed(raw.pushName || selfName || "Eu")
+    : wellFormed(authorCandidate);
 
   const message = buildMessage({
     id: `${remoteJid}:${key.id}`,

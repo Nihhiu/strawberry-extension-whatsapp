@@ -26,10 +26,12 @@ import {
   contactDisplayName,
   conversationTitle,
   fallbackTitle,
+  isFallbackTitle,
   isGroupJid,
   isLidJid,
   isPnJid,
   mapStatus,
+  userPart,
   normalizeBaileysMessage,
   presenceTypingOf,
   reactionOf,
@@ -181,6 +183,116 @@ try {
     }
   }
 } catch { /* store ilegível: começa vazio */ }
+
+/** Nome do perfil do próprio utilizador (pushName), nunca um nome inventado. */
+function ownDisplayName() {
+  const self = currentMyJid();
+  const push = typeof sock?.user?.name === "string" ? sock.user.name.trim() : "";
+  return wellFormed((self && contacts.get(self)) || push || "Eu");
+}
+
+/** Fallback antigo inventado/impreciso que ficou persistido no histórico. */
+function looksLikeBadAuthorName(name) {
+  const value = String(name ?? "").trim();
+  return !value || value === "Marina Silva" || /^Grupo Whats ?App$/i.test(value);
+}
+
+/** Nome de autor conhecido para uma mensagem já guardada, sem inventar nada. */
+function storedAuthorNameFor(m, jid, selfName) {
+  if (m.side === "out") return selfName;
+  const fromAuthor = m.authorId ? authorNameForJid(m.authorId) : "";
+  if (fromAuthor) return fromAuthor;
+  if (!isGroupJid(jid)) {
+    const contact = contactNameFor(jid);
+    if (contact) return contact;
+    const title = chats.get(jid)?.title;
+    if (title && !isFallbackTitle(jid, title)) return title;
+    const user = userPart(jid);
+    return user ? `+${user}` : "Contacto WhatsApp";
+  }
+  // Em grupos, o título é o nome do GRUPO e não identifica o remetente.
+  const user = userPart(m.authorId ?? "");
+  return user ? `+${user}` : "Participante WhatsApp";
+}
+
+/**
+ * Repara histórico persistido por versões antigas da bridge:
+ *  - anexos sem `id`/`url`: o id estável deriva de `m.id`
+ *    (`<remoteJid>:<waKey.id>`), o mesmo que `normalizeBaileysMessage` gera
+ *    hoje; sem ele a app não tem URL para pedir os bytes e o getMedia não
+ *    consegue encontrar a mensagem para descarregar.
+ *  - `authorName` / `replyTo.author` com o nome inventado ("Marina Silva")
+ *    ou o título do grupo ("Grupo WhatsApp").
+ * Corre no arranque e de novo após o login, quando contactos e nome do
+ * perfil próprio estão disponíveis.
+ */
+function repairStoredHistory({ notify = false } = {}) {
+  const changedConversations = new Set();
+  let changed = false;
+  const selfName = ownDisplayName();
+  for (const [jid, list] of messagesByChat) {
+    if (!Array.isArray(list)) continue;
+    let chatChanged = false;
+    const authorById = new Map();
+    for (const m of list) {
+      if (!m || typeof m !== "object") continue;
+      let updated = null;
+      for (const att of m.attachments ?? []) {
+        if (att && typeof att === "object" && !att.id && typeof m.id === "string" && m.id.includes(":")) {
+          const mediaId = `wa-${avatarHash(m.id)}`;
+          att.id = mediaId;
+          att.url = `/media/${encodeURIComponent(mediaId)}`;
+          chatChanged = true;
+        }
+      }
+      if (m.side === "out" || looksLikeBadAuthorName(m.authorName)) {
+        const name = storedAuthorNameFor(m, jid, selfName);
+        if (name && m.authorName !== name) {
+          (updated ??= { ...m }).authorName = name;
+          chatChanged = true;
+        }
+      }
+      authorById.set(m.id, (updated ?? m).authorName);
+      if (m.replyTo) {
+        const targetAuthor = m.replyTo.id ? authorById.get(String(m.replyTo.id)) : "";
+        const badReply = looksLikeBadAuthorName(m.replyTo.author);
+        if (targetAuthor && m.replyTo.author !== targetAuthor) {
+          (updated ??= { ...m }).replyTo = { ...m.replyTo, author: targetAuthor };
+          chatChanged = true;
+        } else if (badReply) {
+          const targetJid = String(m.replyTo.id ?? "").split(":")[0] || jid;
+          const fallback = storedAuthorNameFor(
+            { side: "in", authorId: targetJid },
+            jid,
+            selfName,
+          );
+          if (fallback && fallback !== m.replyTo.author) {
+            (updated ??= { ...m }).replyTo = { ...m.replyTo, author: fallback };
+            chatChanged = true;
+          }
+        }
+      }
+      if (updated) {
+        const at = list.indexOf(m);
+        if (at >= 0) list[at] = updated;
+        changed = true;
+      }
+    }
+    if (chatChanged) changedConversations.add(jid);
+  }
+  if (changed) {
+    try {
+      persistStoreNow();
+    } catch { /* best-effort */ }
+  }
+  if (notify) {
+    for (const jid of changedConversations) {
+      broadcast({ type: "conversation.updated", conversationId: `${PROVIDER_ID}:${jid}` });
+    }
+  }
+  return changed;
+}
+
 // Aliases LID->PN já guardados: funde logo no arranque eventuais chats LID
 // antigos no chat PN (o mesmo id que a app tem vinculado à pessoa).
 if (migrateKnownLidChats()) {
@@ -188,6 +300,7 @@ if (migrateKnownLidChats()) {
     persistStoreNow();
   } catch { /* best-effort */ }
 }
+repairStoredHistory();
 
 let persistTimer = null;
 function persistStoreNow() {
@@ -698,9 +811,21 @@ async function resolveLidAlias(lidJid) {
   return lidToPn.get(lid) ?? "";
 }
 
+let historyRepairTimer = null;
+/** Reaplica a reparação de nomes/anexos quando chegam contactos ou metadados de grupo. */
+function scheduleHistoryRepair() {
+  if (historyRepairTimer) return;
+  historyRepairTimer = setTimeout(() => {
+    historyRepairTimer = null;
+    repairStoredHistory({ notify: true });
+  }, 800);
+  historyRepairTimer.unref?.();
+}
+
 function broadcastConversationChanged(jid) {
   if (!jid) return;
   broadcast({ type: "conversation.updated", conversationId: `${PROVIDER_ID}:${jid}` });
+  scheduleHistoryRepair();
 }
 
 // ---- Fotos de perfil (avatares) ----
@@ -898,7 +1023,15 @@ function downloadAttachment(mediaId) {
   const current = sock;
   if (!current?.downloadMediaMessage || authState.state !== "logged_in") return Promise.resolve(null);
   const raw = rawMessageForDownload(found.messageId);
-  if (!raw) return Promise.resolve(null);
+  if (!raw) {
+    // Histórico importado antes da versão que guardava o proto cru: não há
+    // chaves de media para descarregar. Só um reimport completo (novo QR)
+    // volta a trazer os bytes originais do WhatsApp.
+    console.error(
+      `[whatsapp] sem dados originais para descarregar media ${safe} (${found.messageId}); reimporta o histórico completo`,
+    );
+    return Promise.resolve(null);
+  }
   const task = (async () => {
     try {
       const buffer = await current.downloadMediaMessage(
@@ -1342,6 +1475,9 @@ async function connect() {
     if (connection === "open") {
       qrDataUrl = null;
       setAuth("logged_in");
+      // Agora há nome do perfil próprio e contactos: repara nomes/anexos
+      // antigos e avisa a app para re-sincronizar as conversas abertas.
+      repairStoredHistory({ notify: true });
       // Renovar subscrições de presença (typing remoto) a cada ligação.
       for (const jid of chats.keys()) subscribePresence(jid);
       // Todos os grupos participantes (para "New Message"), mesmo quando já
@@ -1449,6 +1585,7 @@ async function connect() {
         const norm = normalizeBaileysMessage(raw, {
           myJid: currentMyJid(),
           chatTitle: titleForChat(chatJid),
+          selfName: ownDisplayName(),
           resolveRemoteJid: canonicalDmJid,
           resolveAuthorJid: canonicalGroupAuthor,
           authorNameFor: authorNameForJid,
@@ -1481,6 +1618,7 @@ async function connect() {
       const norm = normalizeBaileysMessage(raw, {
         myJid: currentMyJid(),
         chatTitle: titleForChat(chatJid),
+        selfName: ownDisplayName(),
         resolveRemoteJid: canonicalDmJid,
         resolveAuthorJid: canonicalGroupAuthor,
         authorNameFor: authorNameForJid,
@@ -1894,6 +2032,7 @@ const server = createBridgeServer({
           {
             myJid: currentMyJid(),
             chatTitle: titleForChat(conversationId),
+            selfName: ownDisplayName(),
             resolveRemoteJid: canonicalDmJid,
             resolveAuthorJid: canonicalGroupAuthor,
             authorNameFor: authorNameForJid,

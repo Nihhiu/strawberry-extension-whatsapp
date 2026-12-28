@@ -113,6 +113,32 @@ const grpMe = normalizeBaileysMessage(
 assert.equal(grpMe.message.side, "out");
 assert.equal(grpMe.message.authorId, ME);
 
+// 2d-bis. Nome próprio vem do perfil (selfName) ou de "Eu" — nunca o nome
+// inventado "Marina Silva" que ficou persistido em históricos antigos.
+const grpMeNamed = normalizeBaileysMessage(
+  {
+    key: { remoteJid: GROUP, fromMe: true, id: "W2f", participant: ME },
+    messageTimestamp: ts + 125,
+    message: { conversation: "minha com nome" },
+  },
+  { myJid: ME, chatTitle: "Team4Food25", selfName: "Sérgio Gabriel" },
+);
+assert.equal(grpMeNamed.message.authorName, "Sérgio Gabriel");
+assert.equal(grpMe.message.authorName, "Eu");
+assert.notEqual(grpMe.message.authorName, "Marina Silva");
+
+// 2d-ter. Sem participante identificado num grupo, nunca atribuir o nome do
+// grupo como autor.
+const grpUnknownSender = normalizeBaileysMessage(
+  {
+    key: { remoteJid: GROUP, fromMe: false, id: "W2g" },
+    messageTimestamp: ts + 130,
+    message: { conversation: "anónimo" },
+  },
+  { myJid: ME, chatTitle: "Grupo WhatsApp" },
+);
+assert.notEqual(grpUnknownSender.message.authorName, "Grupo WhatsApp");
+
 // 2e. common/normalize: buildConversation/buildMessage preservam campos de grupo.
 const MEMBERS = [
   { id: ANA, name: "Ana Martins", initials: "AM", tone: "peach", role: "member" },
