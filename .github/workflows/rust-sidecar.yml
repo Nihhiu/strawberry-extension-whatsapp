@@ -62,10 +62,10 @@ jobs:
             binary: server
             cross_linker: aarch64-linux-gnu-gcc
             apt_packages: gcc-aarch64-linux-gnu
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             binary: server
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             binary: server
     steps:
