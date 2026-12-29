@@ -6,3 +6,8 @@ session/
 *.log
 *.session/
 .env
+# sessões Rust do sidecar (nunca commitar sessões/segredos)
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+bridge-store.json

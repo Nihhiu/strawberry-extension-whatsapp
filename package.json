@@ -1,9 +1,9 @@
 {
   "name": "strawberry-extension-whatsapp",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "WhatsApp extension for Strawberry — Baileys bridge (Bridge v1.1, port 8791).",
+  "description": "WhatsApp extension for Strawberry — Rust sidecar bridge (Bridge v1.7, port 8791); legacy Node/Baileys bridge retained as rollback.",
   "scripts": {
     "start": "node server.mjs",
     "test": "node test.mjs",

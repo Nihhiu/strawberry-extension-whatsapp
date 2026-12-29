@@ -17,12 +17,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BridgeError, createBridgeServer } from "./common/bridge-server.mjs";
-import { buildConversation, initialsOf, toneFor } from "./common/normalize.mjs";
+import { buildConversation, formatAttachmentMeta, initialsOf, kindFromMime, toneFor } from "./common/normalize.mjs";
 import {
   CAPABILITIES,
   PLATFORM_NAME,
   PROVIDER_ID,
+  aliasedName,
   bareJid,
+  extractEditedContent,
   contactDisplayName,
   conversationTitle,
   fallbackTitle,
@@ -30,7 +32,12 @@ import {
   isGroupJid,
   isLidJid,
   isPnJid,
+  isPlaceholderAuthorName,
+  lookupStatusOf,
   mapStatus,
+  memberAliases,
+  placeholderAttachmentOf,
+  resolveMemberIdentity,
   userPart,
   normalizeBaileysMessage,
   presenceTypingOf,
@@ -57,7 +64,10 @@ const MAX_MESSAGES_PER_CHAT = 100;
 const chats = new Map(); // jid -> {title, unread, ts, preview, archived}
 const messagesByChat = new Map(); // jid -> normalized Message[]
 const index = new Map(); // `${jid}:${waId}` -> { waKey, rawMessage, externalId } (sem o wrapper normalizado)
-const contacts = new Map(); // jid canónico (PN quando conhecido) -> nome (agenda/notify)
+const contacts = new Map(); // jid canónico (PN quando conhecido) -> nome da agenda
+const pushNames = new Map(); // jid canónico (PN quando conhecido) -> nome escolhido no WhatsApp (pushName)
+const abouts = new Map(); // jid canónico (PN quando conhecido) -> descrição pública («Sobre»)
+const aboutCheckedAt = new Map(); // jid -> ts da última consulta de «Sobre»
 const lidToPn = new Map(); // @lid -> PN (@s.whatsapp.net)
 const pnToLid = new Map(); // PN -> @lid
 // Metadados dos grupos (participantes/descrição) para a app mostrar quem
@@ -133,6 +143,22 @@ try {
     for (const [jid, name] of saved.contacts ?? []) {
       if (typeof jid === "string" && typeof name === "string" && name) contacts.set(jid, name);
     }
+    // Nomes escolhidos no WhatsApp (retrocompatível: stores antigos não têm).
+    for (const [jid, name] of saved.pushNames ?? []) {
+      if (typeof jid === "string" && typeof name === "string" && name.trim()) {
+        pushNames.set(jid, name);
+      }
+    }
+    for (const [jid, text] of saved.abouts ?? []) {
+      if (typeof jid === "string" && typeof text === "string" && text.trim()) {
+        abouts.set(jid, text.trim());
+      }
+    }
+    for (const [jid, ts] of saved.aboutsCheckedAt ?? []) {
+      if (typeof jid === "string" && typeof ts === "number" && Number.isFinite(ts)) {
+        aboutCheckedAt.set(jid, ts);
+      }
+    }
     for (const [lid, pn] of saved.aliases ?? []) {
       if (isLidJid(lid) && isPnJid(pn)) {
         lidToPn.set(lid, pn);
@@ -146,14 +172,28 @@ try {
         ? meta.participants.filter((p) => p && typeof p === "object" && (p.id || p.pn || p.lid))
         : [];
       const description = typeof meta.description === "string" ? meta.description : "";
-      if (!participants.length && !description) continue;
+      const subject = typeof meta.subject === "string" ? meta.subject.trim() : "";
+      const linkedParent =
+        typeof meta.linkedParent === "string" && isGroupJid(meta.linkedParent) && meta.linkedParent !== jid
+          ? meta.linkedParent
+          : undefined;
+      const isCommunity = meta.isCommunity === true;
+      const isCommunityAnnounce = meta.isCommunityAnnounce === true;
+      if (!participants.length && !description && !subject && !linkedParent && !isCommunity && !isCommunityAnnounce) continue;
       for (const p of participants) {
         if (isLidJid(p.lid) && isPnJid(p.pn) && !lidToPn.has(p.lid) && !pnToLid.has(p.pn)) {
           lidToPn.set(p.lid, p.pn);
           pnToLid.set(p.pn, p.lid);
         }
       }
-      groups.set(jid, { description, participants });
+      groups.set(jid, {
+        description,
+        participants,
+        ...(subject ? { subject } : {}),
+        ...(linkedParent ? { linkedParent } : {}),
+        ...(isCommunity ? { isCommunity: true } : {}),
+        ...(isCommunityAnnounce ? { isCommunityAnnounce: true } : {}),
+      });
     }
     // Avatares: só mantém os que ainda têm ficheiro em session/media/.
     for (const [jid, url] of saved.avatars ?? []) {
@@ -184,35 +224,50 @@ try {
   }
 } catch { /* store ilegível: começa vazio */ }
 
-/** Nome do perfil do próprio utilizador (pushName), nunca um nome inventado. */
+/** Nome do perfil do próprio utilizador (contacto/pushName), nunca inventado. */
 function ownDisplayName() {
   const self = currentMyJid();
   const push = typeof sock?.user?.name === "string" ? sock.user.name.trim() : "";
-  return wellFormed((self && contacts.get(self)) || push || "Eu");
+  const contact = self ? contactNameFor(self) : "";
+  const pushName = self ? pushNameFor(self) : "";
+  // Nome do próprio perfil (pushName) ganha a contactos que sejam só o
+  // username (@handle), para não mostrar o id como nome próprio.
+  const known = self ? push || pushName || (contact.startsWith("@") ? "" : contact) || contact : "";
+  return wellFormed(known || "Eu");
 }
 
-/** Fallback antigo inventado/impreciso que ficou persistido no histórico. */
-function looksLikeBadAuthorName(name) {
-  const value = String(name ?? "").trim();
-  return !value || value === "Marina Silva" || /^Grupo Whats ?App$/i.test(value);
-}
-
-/** Nome de autor conhecido para uma mensagem já guardada, sem inventar nada. */
+/**
+ * Nome real conhecido para uma mensagem já guardada, sem inventar nada.
+ * Devolve "" quando só existe fallback (número/id) — nesse caso não se
+ * substitui o que está guardado por pior.
+ */
 function storedAuthorNameFor(m, jid, selfName) {
   if (m.side === "out") return selfName;
   const fromAuthor = m.authorId ? authorNameForJid(m.authorId) : "";
   if (fromAuthor) return fromAuthor;
   if (!isGroupJid(jid)) {
-    const contact = contactNameFor(jid);
+    const contact = contactNameFor(jid) || pushNameFor(jid);
     if (contact) return contact;
     const title = chats.get(jid)?.title;
     if (title && !isFallbackTitle(jid, title)) return title;
-    const user = userPart(jid);
-    return user ? `+${user}` : "Contacto WhatsApp";
   }
   // Em grupos, o título é o nome do GRUPO e não identifica o remetente.
-  const user = userPart(m.authorId ?? "");
-  return user ? `+${user}` : "Participante WhatsApp";
+  return "";
+}
+
+/** Tipo de anexo reparado a partir de mime/nome (mantém sticker/voice). */
+function repairedAttachmentKind(att) {
+  const current = typeof att.kind === "string" ? att.kind : "";
+  const mime = String(att.mimeType ?? "").split(";")[0].trim().toLowerCase();
+  if (current === "sticker") return "sticker";
+  if (current === "voice" && mime.startsWith("audio/")) return "voice";
+  const derived = kindFromMime(att.mimeType, att.name);
+  if (derived) return derived;
+  if (current === "voice") return "audio";
+  if (current === "image" || current === "video" || current === "audio" || current === "file") {
+    return current;
+  }
+  return "file";
 }
 
 /**
@@ -230,51 +285,126 @@ function repairStoredHistory({ notify = false } = {}) {
   const changedConversations = new Set();
   let changed = false;
   const selfName = ownDisplayName();
-  for (const [jid, list] of messagesByChat) {
-    if (!Array.isArray(list)) continue;
+  const selfKnown = Boolean(selfName) && selfName !== "Eu";
+  for (const [jid, originalList] of messagesByChat) {
+    if (!Array.isArray(originalList)) continue;
     let chatChanged = false;
+    let list = originalList;
+    // Histórico muito antigo importado sem `authorId` nem nome: em grupos não
+    // há forma de atribuir o remetente (mostrava "Participante WhatsApp" para
+    // sempre). Remove só essas mensagens irrecuperáveis; mensagens com nome
+    // real ou `authorId` mantêm-se e são reparadas abaixo.
+    if (isGroupJid(jid)) {
+      const dropped = list.filter(
+        (m) =>
+          m &&
+          typeof m === "object" &&
+          m.side !== "out" &&
+          !m.authorId &&
+          isPlaceholderAuthorName(m.authorName, m.authorId),
+      );
+      if (dropped.length > 0) {
+        list = list.filter((m) => !dropped.includes(m));
+        messagesByChat.set(jid, list);
+        for (const m of dropped) {
+          if (m?.id) index.delete(m.id);
+        }
+        const droppedTexts = new Set(dropped.map((m) => m.text));
+        const chat = chats.get(jid);
+        if (chat && droppedTexts.has(chat.preview)) {
+          const lastKept = list[list.length - 1];
+          chats.set(jid, { ...chat, preview: lastKept?.text ?? "" });
+        }
+        chatChanged = true;
+        changed = true;
+      }
+    }
     const authorById = new Map();
-    for (const m of list) {
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i];
       if (!m || typeof m !== "object") continue;
       let updated = null;
+      let attachmentsChanged = false;
       for (const att of m.attachments ?? []) {
-        if (att && typeof att === "object" && !att.id && typeof m.id === "string" && m.id.includes(":")) {
+        if (!att || typeof att !== "object") continue;
+        if (!att.id && typeof m.id === "string" && m.id.includes(":")) {
           const mediaId = `wa-${avatarHash(m.id)}`;
           att.id = mediaId;
           att.url = `/media/${encodeURIComponent(mediaId)}`;
-          chatChanged = true;
+          attachmentsChanged = true;
+        }
+        const meta = formatAttachmentMeta(att.mimeType, att.sizeBytes, att.name);
+        if (meta && att.meta !== meta) {
+          att.meta = meta;
+          attachmentsChanged = true;
+        }
+        const nextKind = repairedAttachmentKind(att);
+        if (nextKind && att.kind !== nextKind) {
+          att.kind = nextKind;
+          attachmentsChanged = true;
         }
       }
-      if (m.side === "out" || looksLikeBadAuthorName(m.authorName)) {
-        const name = storedAuthorNameFor(m, jid, selfName);
-        if (name && m.authorName !== name) {
-          (updated ??= { ...m }).authorName = name;
-          chatChanged = true;
-        }
+      if (attachmentsChanged) {
+        chatChanged = true;
+        changed = true;
       }
-      authorById.set(m.id, (updated ?? m).authorName);
+      // Placeholder antigo de anexo no texto (`[nome]` / `nome`): limpar.
+      const placeholderAtt = placeholderAttachmentOf(m.text, m.attachments);
+      if (placeholderAtt && m.text !== "") {
+        (updated ??= { ...m }).text = "";
+        chatChanged = true;
+        changed = true;
+      }
+      const current = updated ?? m;
+      const currentAuthor = current.authorName;
+      let candidate = "";
+      if (m.side === "out") {
+        if (isPlaceholderAuthorName(currentAuthor, m.authorId) || (selfKnown && currentAuthor !== selfName)) {
+          candidate = selfName;
+        }
+      } else if (isPlaceholderAuthorName(currentAuthor, m.authorId)) {
+        candidate = storedAuthorNameFor(m, jid, selfName);
+      }
+      if (candidate && candidate !== currentAuthor) {
+        (updated ??= { ...m }).authorName = candidate;
+        chatChanged = true;
+        changed = true;
+      }
+      const finalAuthor = (updated ?? m).authorName;
+      authorById.set(m.id, finalAuthor);
       if (m.replyTo) {
-        const targetAuthor = m.replyTo.id ? authorById.get(String(m.replyTo.id)) : "";
-        const badReply = looksLikeBadAuthorName(m.replyTo.author);
-        if (targetAuthor && m.replyTo.author !== targetAuthor) {
-          (updated ??= { ...m }).replyTo = { ...m.replyTo, author: targetAuthor };
-          chatChanged = true;
-        } else if (badReply) {
-          const targetJid = String(m.replyTo.id ?? "").split(":")[0] || jid;
-          const fallback = storedAuthorNameFor(
-            { side: "in", authorId: targetJid },
-            jid,
-            selfName,
-          );
-          if (fallback && fallback !== m.replyTo.author) {
-            (updated ??= { ...m }).replyTo = { ...m.replyTo, author: fallback };
+        const replyTo = (updated ?? m).replyTo;
+        if (isPlaceholderAuthorName(replyTo.author)) {
+          const targetAuthor = replyTo.id ? authorById.get(String(replyTo.id)) : "";
+          let name = targetAuthor && !isPlaceholderAuthorName(targetAuthor) ? targetAuthor : "";
+          if (!name) {
+            const targetJid = String(replyTo.id ?? "").split(":")[0] || jid;
+            name = storedAuthorNameFor({ side: "in", authorId: targetJid }, jid, selfName);
+          }
+          if (name && name !== replyTo.author) {
+            (updated ??= { ...m }).replyTo = { ...replyTo, author: name };
             chatChanged = true;
+            changed = true;
+          }
+        }
+      }
+      if (placeholderAtt) {
+        const chat = chats.get(jid);
+        const preview = chat?.preview;
+        if (typeof preview === "string" && preview.trim()) {
+          const matched = placeholderAttachmentOf(preview, m.attachments);
+          if (matched) {
+            chats.set(jid, {
+              ...chat,
+              preview: wellFormed(`📎 ${matched.name || "anexo"}`),
+            });
+            chatChanged = true;
+            changed = true;
           }
         }
       }
       if (updated) {
-        const at = list.indexOf(m);
-        if (at >= 0) list[at] = updated;
+        list[i] = updated;
         changed = true;
       }
     }
@@ -312,6 +442,9 @@ function persistStoreNow() {
         chats: [...chats],
         messages: Object.fromEntries(messagesByChat),
         contacts: [...contacts],
+        pushNames: [...pushNames],
+        abouts: [...abouts],
+        aboutsCheckedAt: [...aboutCheckedAt],
         aliases: [...lidToPn],
         groups: [...groups],
         avatars: [...avatarUrls],
@@ -409,27 +542,80 @@ function registerLidAlias(lidJid, pnJid) {
     contacts.delete(lid);
     changed = true;
   }
+  const lidPushName = pushNames.get(lid);
+  if (lidPushName) {
+    if (!pushNames.get(pn)) pushNames.set(pn, lidPushName);
+    pushNames.delete(lid);
+    changed = true;
+  }
+  const lidAbout = abouts.get(lid);
+  if (lidAbout) {
+    if (!abouts.get(pn)) abouts.set(pn, lidAbout);
+    abouts.delete(lid);
+    changed = true;
+  }
   // Se já existia um chat LID (criado antes de o alias ser conhecido),
   // funde-o no chat PN para não aparecer a mesma pessoa duas vezes na app.
   if (migrateLidChat(lid, pn)) changed = true;
   return changed;
 }
 
-/** Nome de contacto conhecido para um JID (direto ou via alias LID<->PN). */
+/** Nome de contacto (agenda) conhecido para um JID, direto ou via alias. */
 function contactNameFor(jid) {
+  return aliasedName(contacts, jid, lidToPn, pnToLid);
+}
+
+/** Nome escolhido no WhatsApp (pushName) para um JID, direto ou via alias. */
+function pushNameFor(jid) {
+  return aliasedName(pushNames, jid, lidToPn, pnToLid);
+}
+
+/** Descrição pública («Sobre») conhecida para um JID, direto ou via alias. */
+function aboutFor(jid) {
+  return aliasedName(abouts, jid, lidToPn, pnToLid);
+}
+
+/** Nome resolvido: contacto > pushName > participante > "". */
+function resolvedNameFor(jid) {
+  return contactNameFor(jid) || pushNameFor(jid) || groupParticipantNameFor(jid) || "";
+}
+
+/**
+ * Guarda o nome escolhido no WhatsApp (pushName) para um JID, no id canónico
+ * PN quando conhecido. Rejeita placeholders/fallbacks (nunca inventa nomes).
+ */
+function rememberPushName(jid, name) {
   const bare = bareJid(jid);
-  if (!bare) return "";
-  const direct = contacts.get(bare);
-  if (direct) return direct;
-  if (isLidJid(bare)) {
-    const pn = lidToPn.get(bare);
-    return pn ? contacts.get(pn) ?? "" : "";
+  const clean = typeof name === "string" ? wellFormed(name.trim()) : "";
+  if (!bare || !clean) return false;
+  if (!(isPnJid(bare) || isLidJid(bare))) return false;
+  if (isPlaceholderAuthorName(clean, bare)) return false;
+  const target = isLidJid(bare) ? lidToPn.get(bare) || bare : bare;
+  let changed = false;
+  if (pushNames.get(target) !== clean) {
+    pushNames.set(target, clean);
+    changed = true;
   }
-  if (isPnJid(bare)) {
-    const lid = pnToLid.get(bare);
-    return lid ? contacts.get(lid) ?? "" : "";
+  if (target !== bare && pushNames.delete(bare)) changed = true;
+  return changed;
+}
+
+/** Regista o nome do perfil próprio (sock.user) e o alias LID do self. */
+function captureOwnProfile() {
+  const user = sock?.user;
+  if (!user) return false;
+  let changed = false;
+  const userId = bareJid(user.id ?? "");
+  const userLid = bareJid(user.lid ?? "");
+  const pn = isPnJid(userId) ? userId : isPnJid(userLid) ? userLid : "";
+  const lid = isLidJid(userLid) ? userLid : isLidJid(userId) ? userId : "";
+  if (pn && lid && registerLidAlias(lid, pn)) changed = true;
+  const name = typeof user.name === "string" ? user.name.trim() : "";
+  if (name) {
+    if (userId && rememberPushName(userId, name)) changed = true;
+    if (userLid && rememberPushName(userLid, name)) changed = true;
   }
-  return "";
+  return changed;
 }
 
 /**
@@ -567,7 +753,8 @@ function migrateKnownLidChats() {
 
 /** Título apurado de uma conversa: contacto > nome do chat > fallback. */
 function titleForChat(jid) {
-  return wellFormed(conversationTitle(jid, chats.get(jid)?.title, contactNameFor(jid)));
+  const contactOrPush = contactNameFor(jid) || (isGroupJid(jid) ? "" : pushNameFor(jid));
+  return wellFormed(conversationTitle(jid, chats.get(jid)?.title, contactOrPush));
 }
 
 /**
@@ -603,10 +790,19 @@ function rememberContacts(list) {
     }
     const canonical = pn || lid;
     if (!canonical) continue; // status@broadcast, grupos ou ids sem domínio conhecido
-    const name = contactDisplayName(c);
-    if (!name) continue; // updates parciais (só username/imgUrl) não apagam o nome
-    if (contacts.get(canonical) !== name) {
-      contacts.set(canonical, name);
+    // Agenda (`name`) fica em contacts; nome escolhido no WhatsApp (`notify`,
+    // `verifiedName`) fica em pushNames, separado da agenda.
+    const agendaName = typeof c.name === "string" ? wellFormed(c.name.trim()) : "";
+    if (agendaName && contacts.get(canonical) !== agendaName) {
+      contacts.set(canonical, agendaName);
+      changed = true;
+      if (!firstChanged) firstChanged = canonical;
+    }
+    const chosen =
+      (typeof c.notify === "string" && wellFormed(c.notify.trim())) ||
+      (typeof c.verifiedName === "string" && wellFormed(c.verifiedName.trim())) ||
+      "";
+    if (chosen && rememberPushName(canonical, chosen)) {
       changed = true;
       if (!firstChanged) firstChanged = canonical;
     }
@@ -646,7 +842,7 @@ function canonicalGroupAuthor(jid) {
 }
 
 /** Registo cru de um participante de grupo (pn/lid/nome/admin). */
-function participantRecord(p) {
+function participantRecord(p, onPushNameLearned) {
   if (!p || typeof p !== "object") return null;
   const rawId = bareJid(p.id ?? "");
   const rawPn = bareJid(p.phoneNumber ?? "");
@@ -655,6 +851,15 @@ function participantRecord(p) {
   const lid = isLidJid(rawLid) ? rawLid : isLidJid(rawId) ? rawId : "";
   if (!rawId && !pn && !lid) return null;
   if (pn && lid) registerLidAlias(lid, pn);
+  const canonical = pn || lid || rawId;
+  // Nomes de participante (notify/name) alimentam pushNames (nome escolhido).
+  const chosen =
+    (typeof p.notify === "string" && wellFormed(p.notify.trim())) ||
+    (typeof p.name === "string" && wellFormed(p.name.trim())) ||
+    "";
+  if (chosen && canonical && rememberPushName(canonical, chosen)) {
+    if (typeof onPushNameLearned === "function") onPushNameLearned();
+  }
   const admin =
     p.admin === "superadmin" || p.isSuperAdmin === true
       ? "owner"
@@ -681,12 +886,35 @@ function ingestGroupMetadata(group) {
   if (!jid || !isGroupJid(jid)) return null;
   const subject = typeof group.subject === "string" ? wellFormed(group.subject.trim()) : "";
   const prev = groups.get(jid);
+  // Comunidade (Baileys): linkedParent = JID da comunidade-mãe; isCommunity =
+  // este grupo É uma comunidade; isCommunityAnnounce = grupo de comunicados.
+  // Atualizações parciais (`groups.update`) podem não trazer estes campos:
+  // nesse caso preserva-se o valor anterior em vez de o apagar.
+  const linkedRaw = typeof group.linkedParent === "string" ? bareJid(group.linkedParent) : "";
+  const linkedParent =
+    linkedRaw && isGroupJid(linkedRaw) && linkedRaw !== jid
+      ? linkedRaw
+      : typeof group.linkedParent === "string"
+        ? undefined
+        : prev?.linkedParent;
+  const isCommunity = group.isCommunity === true ? true : group.isCommunity === false ? undefined : prev?.isCommunity;
+  const isCommunityAnnounce =
+    group.isCommunityAnnounce === true ? true : group.isCommunityAnnounce === false ? undefined : prev?.isCommunityAnnounce;
+  const extra = {
+    ...(subject ? { subject } : prev?.subject ? { subject: prev.subject } : {}),
+    ...(linkedParent ? { linkedParent } : {}),
+    ...(isCommunity ? { isCommunity: true } : {}),
+    ...(isCommunityAnnounce ? { isCommunityAnnounce: true } : {}),
+  };
   let next = prev;
+  let namesChanged = false;
   if (Array.isArray(group.participants)) {
     const participants = [];
     const seen = new Set();
     for (const p of group.participants) {
-      const rec = participantRecord(p);
+      const rec = participantRecord(p, () => {
+        namesChanged = true;
+      });
       if (!rec) continue;
       const key = rec.pn || rec.lid || rec.id;
       if (seen.has(key)) continue;
@@ -695,16 +923,21 @@ function ingestGroupMetadata(group) {
     }
     const description =
       typeof group.desc === "string" ? wellFormed(group.desc.trim()) : prev?.description ?? "";
-    next = { description, participants };
+    next = { description, participants, ...extra };
   } else if (typeof group.desc === "string" && prev) {
-    next = { ...prev, description: wellFormed(group.desc.trim()) };
+    next = { ...prev, description: wellFormed(group.desc.trim()), ...extra };
+  } else if (typeof group.desc === "string") {
+    next = { description: wellFormed(group.desc.trim()), participants: [], ...extra };
   } else if (prev === undefined) {
     // Só assunto (groups.update parcial): sem participantes ainda, mas o
     // grupo fica conhecido para não se perder a descrição quando chegar.
-    next = { description: "", participants: [] };
+    next = { description: "", participants: [], ...extra };
+  } else if (Object.keys(extra).length && JSON.stringify(extra) !== JSON.stringify({ ...(prev.subject ? { subject: prev.subject } : {}), ...(prev.linkedParent ? { linkedParent: prev.linkedParent } : {}), ...(prev.isCommunity ? { isCommunity: true } : {}), ...(prev.isCommunityAnnounce ? { isCommunityAnnounce: true } : {}) })) {
+    next = { ...prev, ...extra };
   }
-  const changed = !prev || JSON.stringify(next) !== JSON.stringify(prev);
-  if (changed) groups.set(jid, next);
+  const metaChanged = !prev || JSON.stringify(next) !== JSON.stringify(prev);
+  if (metaChanged) groups.set(jid, next);
+  const changed = metaChanged || namesChanged;
   return { jid, subject, changed };
 }
 
@@ -718,16 +951,35 @@ function groupMembersFor(jid) {
     const id = canonicalGroupAuthor(candidate);
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    const name = wellFormed(contactNameFor(id) || rec.name || fallbackTitle(id));
+    const aliases = memberAliases(rec, id, lidToPn, pnToLid);
+    const lookupNames = [id, ...aliases];
+    const contact =
+      lookupNames.map((j) => contactNameFor(j)).find(Boolean) || "";
+    const push =
+      lookupNames.map((j) => pushNameFor(j)).find(Boolean) || "";
+    const isSelf = isSelfJid(id);
+    const identity = resolveMemberIdentity({
+      id,
+      // No próprio utilizador, um "contacto" que é só @username não deve
+      // esconder o nome real do perfil (pushName).
+      contactName: isSelf && contact.startsWith("@") && push ? "" : contact,
+      pushName: push,
+      participantName: rec.name || "",
+      fallbackName: fallbackTitle(id),
+    });
     const role = rec.admin === "owner" || rec.admin === "admin" ? rec.admin : "member";
     const avatarUrl = avatarUrlFor(id);
+    const about = lookupNames.map((j) => aboutFor(j)).find(Boolean) || "";
     out.push({
       id,
-      name,
-      initials: initialsOf(name),
+      name: identity.name,
+      nameSource: identity.nameSource,
+      initials: initialsOf(identity.name),
       tone: toneFor(id),
       role,
-      ...(isSelfJid(id) ? { isSelf: true } : {}),
+      ...(aliases.length ? { aliases } : {}),
+      ...(about ? { about } : {}),
+      ...(isSelf ? { isSelf: true } : {}),
       ...(avatarUrl ? { avatarUrl } : {}),
     });
   }
@@ -750,9 +1002,249 @@ function groupParticipantNameFor(jid) {
   return "";
 }
 
-/** Nome de autor para mensagens: contacto (agenda/notify) > participante > "". */
+/** Nome de autor: contacto (agenda) > pushName > participante > "". */
 function authorNameForJid(jid) {
-  return contactNameFor(jid) || groupParticipantNameFor(jid);
+  return resolvedNameFor(jid);
+}
+
+/**
+ * Aprende nomes escolhidos (pushName) das mensagens recebidas/histórico e
+ * aliases LID<->PN das chaves (participantAlt/remoteJidAlt). Devolve true se
+ * aprendeu algo novo (persiste e agenda a reparação do histórico antigo).
+ */
+function learnPushNameFromRaw(raw) {
+  if (!raw || typeof raw !== "object") return false;
+  const key = raw.key ?? {};
+  let changed = false;
+  const pairs = [
+    [key.participant, key.participantAlt],
+    [key.participant, key.participantPn],
+    [key.remoteJid, key.remoteJidAlt],
+    [key.remoteJid, key.remoteJidPn],
+  ];
+  for (const [a, b] of pairs) {
+    if (!a || !b) continue;
+    const ba = bareJid(a);
+    const bb = bareJid(b);
+    if (isLidJid(ba) && isPnJid(bb)) {
+      if (registerLidAlias(ba, bb)) changed = true;
+    } else if (isLidJid(bb) && isPnJid(ba)) {
+      if (registerLidAlias(bb, ba)) changed = true;
+    }
+  }
+  const push = typeof raw.pushName === "string" ? raw.pushName.trim() : "";
+  if (push) {
+    const remote = key.remoteJid ?? "";
+    let who = "";
+    if (key.fromMe) who = currentMyJid();
+    else if (isGroupJid(remote)) who = key.participant || "";
+    else who = canonicalDmJid(remote);
+    if (who && rememberPushName(who, push)) changed = true;
+  }
+  if (changed) {
+    persistStore();
+    scheduleHistoryRepair();
+  }
+  return changed;
+}
+
+// Backfill conservador de nomes escolhidos para JIDs PN sem nome conhecido.
+// A API do Baileys 7.3 instalada (onWhatsApp/fetchStatus) NÃO devolve o
+// pushName — onWhatsApp devolve {jid, exists} e fetchStatus devolve o texto
+// de estado. Só se aceita um campo explícito de nome (notify/name/pushName)
+// caso uma versão futura o devolva; nunca se usa o texto de estado como nome.
+const NAME_BACKFILL_MAX = 10;
+const NAME_BACKFILL_GAP_MS = 500;
+const nameBackfillTried = new Set();
+let nameBackfillRunning = false;
+function pushNameFromLookupResult(hit, jid) {
+  if (!hit || typeof hit !== "object") return "";
+  const target = bareJid(jid);
+  if (hit.id && bareJid(hit.id) !== target && hit.jid && bareJid(hit.jid) !== target) return "";
+  for (const field of ["notify", "name", "pushName"]) {
+    if (typeof hit[field] === "string" && hit[field].trim()) return hit[field].trim();
+  }
+  return "";
+}
+async function backfillMissingNames() {
+  const current = sock;
+  if (nameBackfillRunning || !current || authState.state !== "logged_in") return;
+  const missing = new Set();
+  const consider = (jid) => {
+    let bare = bareJid(jid);
+    // Participantes só-LID (grupos/comunidades): resolve para PN pelo alias
+    // conhecido — sem isto nunca entram no backfill e fica visível o número.
+    if (bare && isLidJid(bare)) bare = lidToPn.get(bare) || bare;
+    if (!bare || !isPnJid(bare) || bare === currentMyJid()) return;
+    if (nameBackfillTried.has(bare)) return;
+    if (contactNameFor(bare) || pushNameFor(bare) || groupParticipantNameFor(bare)) return;
+    missing.add(bare);
+  };
+  for (const jid of chats.keys()) consider(jid);
+  for (const list of messagesByChat.values()) {
+    for (const m of list ?? []) if (m?.authorId) consider(m.authorId);
+  }
+  for (const meta of groups.values()) {
+    for (const p of meta.participants ?? []) {
+      if (p?.pn) consider(p.pn);
+      else if (p?.id) consider(p.id);
+    }
+  }
+  const queue = [...missing].slice(0, NAME_BACKFILL_MAX);
+  if (!queue.length) return;
+  nameBackfillRunning = true;
+  let learned = false;
+  try {
+    for (const jid of queue) {
+      if (sock !== current || authState.state !== "logged_in") break;
+      nameBackfillTried.add(jid);
+      let found = "";
+      try {
+        if (typeof current.fetchStatus === "function") {
+          const list = await current.fetchStatus(jid);
+          const hit = Array.isArray(list)
+            ? list.find((r) => r && bareJid(r.id ?? r.jid ?? "") === jid)
+            : null;
+          found = pushNameFromLookupResult(hit, jid);
+        }
+      } catch { /* sem suporte/limite: best-effort */ }
+      if (!found) {
+        try {
+          if (typeof current.onWhatsApp === "function") {
+            const res = await current.onWhatsApp(userPart(jid));
+            const hit = Array.isArray(res)
+              ? res.find((r) => r && (bareJid(r.jid ?? "") === jid || r.exists))
+              : null;
+            found = pushNameFromLookupResult(hit, jid);
+          }
+        } catch { /* best-effort */ }
+      }
+      if (found && rememberPushName(jid, found)) learned = true;
+      await new Promise((r) => setTimeout(r, NAME_BACKFILL_GAP_MS).unref?.());
+    }
+  } finally {
+    nameBackfillRunning = false;
+  }
+  if (learned) {
+    persistStore();
+    scheduleHistoryRepair();
+  }
+}
+
+// Descrição pública («Sobre») dos membros conhecidos: lotes USync espaçados,
+// cacheados em `abouts` com TTL. Só se consultam JIDs PN (LID->PN quando há
+// alias); falhas/privacidade apenas deixam o campo vazio.
+const ABOUT_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
+const ABOUT_BATCH_SIZE = 30;
+const ABOUT_BATCH_GAP_MS = 800;
+let aboutRefreshRunning = false;
+let aboutRefreshPending = false;
+
+function collectAboutTargets() {
+  const targets = new Set();
+  const add = (jid) => {
+    const bare = bareJid(jid);
+    if (!bare) return;
+    const canonical = isPnJid(bare) ? bare : isLidJid(bare) ? lidToPn.get(bare) || "" : "";
+    if (canonical) targets.add(canonical);
+  };
+  for (const jid of contacts.keys()) add(jid);
+  for (const jid of chats.keys()) if (!isGroupJid(jid)) add(jid);
+  for (const meta of groups.values()) {
+    for (const p of meta.participants ?? []) add(p?.pn || p?.lid || p?.id);
+  }
+  return targets;
+}
+
+async function refreshAbouts(force = false) {
+  const current = sock;
+  if (!current || authState.state !== "logged_in" || typeof current.fetchStatus !== "function") {
+    return;
+  }
+  if (aboutRefreshRunning) {
+    aboutRefreshPending = true;
+    return;
+  }
+  const now = Date.now();
+  const targets = [...collectAboutTargets()].filter((jid) => {
+    if (force) return true;
+    const checked = aboutCheckedAt.get(jid);
+    return !checked || now - checked >= ABOUT_REFRESH_TTL_MS;
+  });
+  if (!targets.length) return;
+  aboutRefreshRunning = true;
+  let changed = false;
+  let changedJid = "";
+  try {
+    for (let i = 0; i < targets.length; i += ABOUT_BATCH_SIZE) {
+      if (sock !== current || authState.state !== "logged_in") break;
+      const batch = targets.slice(i, i + ABOUT_BATCH_SIZE);
+      let list = null;
+      try {
+        list = await current.fetchStatus(...batch);
+      } catch {
+        list = null;
+      }
+      if (Array.isArray(list)) {
+        const checkedAt = Date.now();
+        for (const jid of batch) aboutCheckedAt.set(jid, checkedAt);
+        const byId = new Map();
+        for (const hit of list) {
+          const id = bareJid(hit?.id ?? "");
+          if (id) byId.set(id, hit);
+        }
+        for (const jid of batch) {
+          let entry = byId.get(jid);
+          if (!entry) {
+            for (const [rid, hit] of byId) {
+              if (lidToPn.get(rid) === jid || pnToLid.get(rid) === jid) {
+                entry = hit;
+                break;
+              }
+            }
+          }
+          if (!entry) continue;
+          const text = lookupStatusOf(entry);
+          const prev = abouts.get(jid) ?? "";
+          if (text) {
+            if (text !== prev) {
+              abouts.set(jid, text);
+              changed = true;
+              if (!changedJid) changedJid = jid;
+            }
+          } else if (prev) {
+            abouts.delete(jid);
+            changed = true;
+            if (!changedJid) changedJid = jid;
+          }
+        }
+      }
+      if (i + ABOUT_BATCH_SIZE < targets.length) {
+        await new Promise((r) => setTimeout(r, ABOUT_BATCH_GAP_MS).unref?.());
+      }
+    }
+  } finally {
+    aboutRefreshRunning = false;
+  }
+  persistStore();
+  if (aboutRefreshPending) {
+    aboutRefreshPending = false;
+    void refreshAbouts();
+  }
+  if (changed) {
+    let notifyJid = changedJid;
+    for (const [gid, meta] of groups) {
+      const hasMember = (meta.participants ?? []).some((p) => {
+        const id = canonicalGroupAuthor(p.pn || p.lid || p.id || "");
+        return id === changedJid;
+      });
+      if (hasMember) {
+        notifyJid = gid;
+        break;
+      }
+    }
+    broadcastConversationChanged(notifyJid || changedJid);
+  }
 }
 
 // Metadados de grupo em falta: pedido em voo + última tentativa (cooldown).
@@ -1360,6 +1852,38 @@ function findRecordByReply(externalId, replyTo) {
   return found ? index.get(found.id) : null;
 }
 
+/**
+ * Atualiza uma mensagem guardada (edição/recibo/apagar), mantém preview do
+ * chat coerente e avisa a app. Devolve a nova mensagem ou null se nada mudou.
+ */
+function replaceStoredMessage(chatJid, messageId, mutate) {
+  const list = messagesByChat.get(chatJid);
+  if (!Array.isArray(list)) return null;
+  const at = list.findIndex((m) => m.id === messageId);
+  if (at < 0) return null;
+  const prev = list[at];
+  const next = mutate(prev);
+  if (!next || next === prev) return null;
+  list[at] = next;
+  messagesByChat.set(chatJid, list);
+  if (next.text !== prev.text) {
+    const chat = chats.get(chatJid);
+    if (chat && chat.preview === prev.text) {
+      chats.set(chatJid, { ...chat, preview: next.text || "" });
+    }
+  }
+  persistStore();
+  broadcast({ type: "message.updated", conversationId: next.conversationId, message: next });
+  return next;
+}
+
+function markStoredMessageDeleted(chatJid, messageId) {
+  return replaceStoredMessage(chatJid, messageId, (prev) => {
+    if (prev.deleted || prev.text === "[mensagem apagada]") return prev;
+    return { ...prev, deleted: true, edited: false, text: "[mensagem apagada]" };
+  });
+}
+
 function scheduleConnect(delay, { clearSession = false } = {}) {
   if (shuttingDown) return;
   if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -1410,11 +1934,83 @@ async function refreshParticipatingGroups() {
         if (!notifyJid) notifyJid = jid;
       }
     }
+    // Comunidades: `groupFetchAllParticipating` pode não incluir os JIDs-mãe
+    // das comunidades nem marcar subgrupos. `communityFetchAllParticipating`
+    // devolve as comunidades (isCommunity) e os seus subgrupos (linkedParent).
+    try {
+      const communities = await current.communityFetchAllParticipating?.();
+      if (sock === current && communities && typeof communities === "object") {
+        for (const [jid, group] of Object.entries(communities)) {
+          if (!jid || jid === "status@broadcast") continue;
+          const meta = ingestGroupMetadata(group ? { ...group, id: group.id ?? jid } : { id: jid });
+          // Garante linkedParent mesmo quando a entrada veio sem ele.
+          const prevMeta = groups.get(jid);
+          if (prevMeta && group?.isCommunity && !prevMeta.linkedParent) {
+            // entrada é a própria comunidade: nada a ligar
+          }
+          const prev = chats.get(jid);
+          const subject = meta?.subject ?? "";
+          if (!prev) {
+            rememberChat(jid, { title: subject || fallbackTitle(jid) });
+            subscribePresence(jid);
+            anyChanged = true;
+            if (!notifyJid) notifyJid = jid;
+          } else if (subject && prev.title !== subject) {
+            rememberChat(jid, { title: subject });
+            subscribePresence(jid);
+            anyChanged = true;
+            if (!notifyJid) notifyJid = jid;
+          } else if (meta?.changed) {
+            anyChanged = true;
+            if (!notifyJid) notifyJid = jid;
+          }
+        }
+        // Liga subgrupos já conhecidos aos espaços (patch de linkedParent;
+        // nunca cria chats para grupos de que não participamos). Um grupo
+        // pode já existir em `chats` mesmo sem metadados em `groups` (ex.:
+        // conversa antiga restaurada): nesse caso cria-se a entrada mínima
+        // para o snapshot do espaço chegar à app.
+        for (const [rawJid, meta] of Object.entries(communities)) {
+          if (!meta?.isCommunity || typeof current.communityFetchLinkedGroups !== "function") continue;
+          const communityJid = bareJid(rawJid);
+          if (!communityJid) continue;
+          try {
+            const linked = await current.communityFetchLinkedGroups(communityJid);
+            if (sock !== current) break;
+            const parentJid =
+              typeof linked?.communityJid === "string" && bareJid(linked.communityJid)
+                ? bareJid(linked.communityJid)
+                : communityJid;
+            for (const g of linked?.linkedGroups ?? []) {
+              const gid = bareJid(g?.id ?? "");
+              if (!gid || gid === parentJid || groups.get(gid)?.isCommunity) continue;
+              const before = groups.get(gid);
+              if (!before && !chats.has(gid)) continue;
+              if (before?.linkedParent === parentJid) continue;
+              const subject =
+                typeof g?.subject === "string" ? wellFormed(g.subject.trim()) : "";
+              groups.set(gid, {
+                description: before?.description ?? "",
+                participants: before?.participants ?? [],
+                ...(before?.subject ? { subject: before.subject } : {}),
+                ...(before?.isCommunityAnnounce ? { isCommunityAnnounce: true } : {}),
+                ...(subject && !before?.subject ? { subject } : {}),
+                linkedParent: parentJid,
+              });
+              anyChanged = true;
+              if (!notifyJid) notifyJid = gid;
+            }
+          } catch { /* best-effort por comunidade */ }
+        }
+      }
+    } catch { /* best-effort: comunidades são aditivas */ }
     if (anyChanged) {
       persistStore();
       broadcastConversationChanged(notifyJid);
     }
   } catch { /* best-effort */ }
+  void backfillMissingNames();
+  void refreshAbouts();
 }
 
 /** Resolve em segundo plano aliases LID->PN de chats/contactos já guardados. */
@@ -1475,6 +2071,8 @@ async function connect() {
     if (connection === "open") {
       qrDataUrl = null;
       setAuth("logged_in");
+      // Nome do perfil próprio (sock.user.name) alimenta pushNames do self.
+      if (captureOwnProfile()) persistStore();
       // Agora há nome do perfil próprio e contactos: repara nomes/anexos
       // antigos e avisa a app para re-sincronizar as conversas abertas.
       repairStoredHistory({ notify: true });
@@ -1484,6 +2082,8 @@ async function connect() {
       // há chats em memória; e aliases LID->PN para nomes/dedupe de contactos.
       void refreshParticipatingGroups();
       void resolveKnownLidAliases();
+      void backfillMissingNames();
+      void refreshAbouts();
       if (needsContactsBootstrap) void resyncContactsFromAppState();
     }
     if (connection === "close") {
@@ -1566,7 +2166,7 @@ async function connect() {
       for (const pair of lidPnMappings ?? []) {
         if (pair?.lid && pair?.pn) registerLidAlias(pair.lid, pair.pn);
       }
-      rememberContacts(histContacts);
+      if (rememberContacts(histContacts)) scheduleHistoryRepair();
       for (const chat of histChats ?? []) {
         if (!chat.id || chat.id === "status@broadcast") continue;
         const jid = canonicalDmJid(chat.id);
@@ -1581,6 +2181,7 @@ async function connect() {
         (a, b) => Number(a.messageTimestamp ?? 0) - Number(b.messageTimestamp ?? 0),
       );
       for (const raw of sorted) {
+        learnPushNameFromRaw(raw);
         const chatJid = canonicalDmJid(raw.key?.remoteJid ?? "");
         const norm = normalizeBaileysMessage(raw, {
           myJid: currentMyJid(),
@@ -1597,6 +2198,7 @@ async function connect() {
 
   sock.ev.on("messages.upsert", ({ messages, type }) => {
     for (const raw of messages) {
+      learnPushNameFromRaw(raw);
       subscribePresence(raw.key?.remoteJid);
       const reaction = reactionOf(raw);
       if (reaction?.targetId) {
@@ -1625,15 +2227,13 @@ async function connect() {
       });
       if (!norm) continue;
       if (norm.editedOfId) {
-        const list = messagesByChat.get(norm.externalId) ?? [];
-        const at = list.findIndex((m) => m.id === norm.editedOfId);
-        if (at >= 0) {
-          const msg = { ...list[at], text: norm.message.text, edited: true };
-          list[at] = msg;
-          messagesByChat.set(norm.externalId, list);
-          broadcast({ type: "message.updated", conversationId: msg.conversationId, message: msg });
-          continue;
-        }
+        replaceStoredMessage(norm.externalId, norm.editedOfId, (prev) => ({
+          ...prev,
+          text: norm.message.text,
+          edited: true,
+          editedAt: Date.now(),
+        }));
+        continue;
       }
       if (type === "append") {
         applyNormalized(norm, { silent: true });
@@ -1644,17 +2244,42 @@ async function connect() {
   });
 
   sock.ev.on("messages.update", (updates) => {
-    for (const { key, update } of updates) {
-      if (!key?.id || !key.remoteJid) continue;
+    const revokeStub = waProto?.WebMessageInfo?.StubType?.REVOKE ?? 1;
+    for (const { key, update } of updates ?? []) {
+      if (!key?.id || !key.remoteJid || !update) continue;
       const chatJid = canonicalDmJid(key.remoteJid);
       const id = `${chatJid}:${key.id}`;
-      const list = messagesByChat.get(chatJid) ?? [];
-      const at = list.findIndex((m) => m.id === id);
-      if (at < 0 || update.status == null) continue;
-      const msg = { ...list[at], status: mapStatus(update.status) };
-      list[at] = msg;
-      messagesByChat.set(chatJid, list);
-      broadcast({ type: "message.updated", conversationId: msg.conversationId, message: msg });
+      // Edição: `update.message.editedMessage.message` traz o novo conteúdo.
+      const edited = extractEditedContent(update);
+      if (edited && typeof edited.text === "string") {
+        const ts = Number(update.messageTimestamp);
+        replaceStoredMessage(chatJid, id, (prev) => ({
+          ...prev,
+          text: edited.text,
+          edited: true,
+          editedAt: Number.isFinite(ts) && ts > 0 ? ts * 1000 : Date.now(),
+        }));
+        continue;
+      }
+      // Revoke: a mensagem original passa a tombstone (não fica o conteúdo antigo).
+      if (update.messageStubType === revokeStub) {
+        markStoredMessageDeleted(chatJid, id);
+        continue;
+      }
+      if (update.status == null) continue;
+      const status = mapStatus(update.status);
+      replaceStoredMessage(chatJid, id, (prev) =>
+        prev.status === status ? prev : { ...prev, status },
+      );
+    }
+  });
+
+  // Apagar localmente noutro dispositivo (app-state sync): tombstone também.
+  sock.ev.on("messages.delete", (payload) => {
+    for (const key of Array.isArray(payload?.keys) ? payload.keys : []) {
+      if (!key?.id || !key.remoteJid) continue;
+      const chatJid = canonicalDmJid(key.remoteJid);
+      markStoredMessageDeleted(chatJid, `${chatJid}:${key.id}`);
     }
   });
 
@@ -1865,6 +2490,10 @@ const server = createBridgeServer({
         messagesByChat.clear();
         index.clear();
         contacts.clear();
+        pushNames.clear();
+        abouts.clear();
+        aboutCheckedAt.clear();
+        nameBackfillTried.clear();
         lidToPn.clear();
         pnToLid.clear();
         groups.clear();
@@ -1919,7 +2548,32 @@ const server = createBridgeServer({
           if (lid) covered.add(lid);
         }
       };
+      // Snapshot do espaço-mãe de um subgrupo (nome/descrição/avatar).
+      // O espaço-mãe nunca é listado como conversa (ver skip abaixo).
+      const spaceSnapshotFor = (jid) => {
+        const meta = groups.get(bareJid(jid));
+        const parentId = meta?.linkedParent;
+        if (!parentId || parentId === bareJid(jid)) return undefined;
+        enqueueAvatar(parentId);
+        const parentMeta = groups.get(parentId);
+        const title =
+          parentMeta?.subject || chats.get(parentId)?.title || fallbackTitle(parentId);
+        const pAvatar = avatarUrlFor(parentId);
+        const pDesc = (parentMeta?.description ?? "").trim();
+        return {
+          id: parentId,
+          title: wellFormed(title),
+          ...(pDesc ? { description: wellFormed(pDesc) } : {}),
+          ...(pAvatar ? { avatarUrl: pAvatar } : {}),
+        };
+      };
       for (const [jid, chat] of chats) {
+        // A comunidade-mãe não é um chat aberto: só alimenta o snapshot dos
+        // seus subgrupos. Sem isto surgia uma linha vazia «TNB» na sidebar.
+        if (isGroupJid(jid) && groups.get(bareJid(jid))?.isCommunity) {
+          markCovered(jid);
+          continue;
+        }
         // Atividade real = maior `ts` das mensagens conhecidas; `chat.ts`
         // pode estar inflacionado por importações antigas (ou ser 0 quando
         // ainda não há mensagens). Sem mensagens, vale o que o chat tiver.
@@ -1936,6 +2590,10 @@ const server = createBridgeServer({
         const isGroup = isGroupJid(jid);
         const members = isGroup ? groupMembersFor(jid) : [];
         const description = isGroup ? (groups.get(bareJid(jid))?.description ?? "").trim() : "";
+        const space = isGroup ? spaceSnapshotFor(jid) : undefined;
+        const isSpaceAnnounce = isGroup
+          ? groups.get(bareJid(jid))?.isCommunityAnnounce === true
+          : false;
         if (isGroup && !(groups.get(bareJid(jid))?.participants?.length)) {
           pendingGroupFetches.push(jid);
         }
@@ -1945,7 +2603,13 @@ const server = createBridgeServer({
             externalId: jid,
             platformId: "whatsapp",
             platformName: PLATFORM_NAME,
-            title: wellFormed(conversationTitle(jid, chat.title, contactNameFor(jid))),
+            title: wellFormed(
+              conversationTitle(
+                jid,
+                chat.title,
+                contactNameFor(jid) || (isGroup ? "" : pushNameFor(jid)),
+              ),
+            ),
             kind: isGroup ? "group" : "dm",
             unread: chat.unread || 0,
             archived: !!chat.archived,
@@ -1954,6 +2618,8 @@ const server = createBridgeServer({
             ...(avatarUrl ? { avatarUrl } : {}),
             ...(members.length ? { members } : {}),
             ...(description ? { description } : {}),
+            ...(space ? { space } : {}),
+            ...(isSpaceAnnounce ? { isSpaceAnnounce: true } : {}),
             encryptionNote: "E2EE WhatsApp",
           }),
         );
@@ -1966,14 +2632,14 @@ const server = createBridgeServer({
       // para iniciar conversa, mas ficam fora do Inbox (que só mostra chats
       // com atividade recente).
       const listedContacts = new Set();
-      for (const [jid, name] of contacts) {
+      const addPlaceholder = (jid, name) => {
         const bare = bareJid(jid);
-        if (!name || !bare || covered.has(bare)) continue;
+        if (!name || !bare || covered.has(bare)) return;
         const pn = isPnJid(bare) ? bare : lidToPn.get(bare) ?? "";
         const lid = isLidJid(bare) ? bare : pnToLid.get(bare) ?? "";
-        if ((pn && covered.has(pn)) || (lid && covered.has(lid))) continue;
+        if ((pn && covered.has(pn)) || (lid && covered.has(lid))) return;
         const canonical = pn || lid || bare;
-        if (listedContacts.has(canonical) || seen.has(canonical)) continue;
+        if (listedContacts.has(canonical) || seen.has(canonical)) return;
         listedContacts.add(canonical);
         enqueueAvatar(canonical);
         const contactAvatar = avatarUrlFor(canonical);
@@ -1993,7 +2659,9 @@ const server = createBridgeServer({
             encryptionNote: "E2EE WhatsApp",
           }),
         );
-      }
+      };
+      for (const [jid, name] of contacts) addPlaceholder(jid, name);
+      for (const [jid, name] of pushNames) addPlaceholder(jid, name);
       return entries.sort((a, b) => b.sortKey - a.sortKey);
     },
     messages: async (externalId) => {

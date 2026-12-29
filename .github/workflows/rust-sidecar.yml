@@ -1,0 +1,154 @@
+name: Rust sidecar release
+
+# Builds the Rust WhatsApp sidecar (sidecar/) for all desktop
+# platforms and attaches per-target zips + SHA256SUMS to the GitHub Release.
+# The legacy Node workflow (release.yml) still runs on the same tag and
+# attaches whatsapp-<version>.zip (server.mjs bundle) — that asset remains the
+# documented rollback path. The publish job below tolerates the release
+# already existing (view-or-create) so the two workflows can share a tag.
+#
+# KNOWN GAP (core, reportado — não corrigido aqui): o catálogo do core
+# Strawberry tem um único packageUrl escalar por extensão, sem mapa de
+# assets por OS/arch; até essa seleção por target existir no core, só um
+# dos zips por-target pode ser referenciado no catálogo. Ver relatório
+# final da migração Rust / docs/research.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install protoc
+        uses: ilammy/setup-protoc@v1
+        with:
+          version: "25.1"
+
+      - name: Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test sidecar (default + whatsapp features)
+        working-directory: sidecar
+        run: |
+          cargo test --locked
+          cargo test --locked --features whatsapp
+
+  build:
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: server.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            binary: server
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            binary: server
+            cross_linker: aarch64-linux-gnu-gcc
+            apt_packages: gcc-aarch64-linux-gnu
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            binary: server
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            binary: server
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extra packages (cross linker)
+        if: matrix.apt_packages != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt_packages }}
+
+      - name: Install protoc
+        uses: ilammy/setup-protoc@v1
+        with:
+          version: "25.1"
+
+      - name: Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release
+        working-directory: sidecar
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.cross_linker }}
+        run: cargo build --release --locked --features whatsapp --target ${{ matrix.target }}
+
+      - name: Stage per-target zip
+        shell: bash
+        run: |
+          VERSION=$(node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync('manifest.json','utf8')).version)")
+          rm -rf staging release
+          mkdir -p staging release
+          cp manifest.json staging/manifest.json
+          cp LICENSE staging/LICENSE
+          cp "sidecar/target/${{ matrix.target }}/release/${{ matrix.binary }}" "staging/${{ matrix.binary }}"
+          ls -la staging
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path staging/* -DestinationPath \"release/whatsapp-${VERSION}-${{ matrix.target }}.zip\" -CompressionLevel Optimal"
+          else
+            (cd staging && zip -r -X "../release/whatsapp-${VERSION}-${{ matrix.target }}.zip" . )
+          fi
+          ls -la release
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: whatsapp-${{ matrix.target }}
+          path: release/*.zip
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (for manifest version)
+        uses: actions/checkout@v4
+
+      - name: Download all zips
+        uses: actions/download-artifact@v4
+        with:
+          path: downloads
+          merge-multiple: true
+
+      - name: Verify tag + checksums, attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync('manifest.json','utf8')).version)")
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          echo "manifest.json version: $VERSION"
+          echo "tag version: $TAG_VERSION"
+          if [ "$VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match manifest.json version $VERSION"
+            exit 1
+          fi
+          mkdir -p release
+          cp downloads/*.zip release/
+          (cd release && sha256sum *.zip > SHA256SUMS)
+          ls -la release
+          cat release/SHA256SUMS
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release/*.zip release/SHA256SUMS --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release/*.zip release/SHA256SUMS \
+              --title "WhatsApp extension ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

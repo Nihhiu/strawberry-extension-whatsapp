@@ -1,7 +1,7 @@
 // Strawberry — normalização Baileys (WhatsApp) -> contrato Bridge v1.
 // Funções PURAS (sem rede), testadas em test.mjs com fixtures de mensagens
 // com a forma proto do Baileys (key/pushName/message/messageTimestamp).
-import { avatarHash, buildMessage, formatAttachmentMeta } from "./common/normalize.mjs";
+import { avatarHash, buildMessage, formatAttachmentMeta, kindFromMime } from "./common/normalize.mjs";
 
 export const PROVIDER_ID = "com.strawberry.whatsapp";
 export const PLATFORM_NAME = "WhatsApp";
@@ -108,25 +108,31 @@ export function attachmentOf(message = {}, { mediaId } = {}) {
     const media = message[key];
     if (!media) continue;
     const contentType = media.mimetype ?? `application/${kind}`;
+    const fileName =
+      typeof media.fileName === "string" && media.fileName.trim() ? media.fileName.trim() : "";
+    const name = fileName || `${kind} WhatsApp`;
+    const mimeKind = kindFromMime(contentType, fileName);
     // Estruturados (v1.2): nota de voz = audioMessage com ptt=true.
     // Sticker mantém kind próprio: a app renderiza-o plano/transparente e
     // pode guardá-lo na biblioteca; no envio, só stickers webp 512×512
     // voltam como sticker nativo (resto cai para imagem/vídeo por mime).
-    const attachKind =
-      kind === "image"
-        ? "image"
-        : kind === "audio"
-          ? media.ptt
-            ? "voice"
-            : "audio"
-          : kind === "video"
-            ? "video"
-            : kind === "sticker"
-              ? "sticker"
-              : "file";
+    // Documentos do WhatsApp podem trazer mime de áudio/imagem (ex.: .wav
+    // enviado como ficheiro, stickers antigos): o mime/extensão manda.
+    let attachKind;
+    if (kind === "sticker") attachKind = "sticker";
+    else if (kind === "audio") attachKind = media.ptt ? "voice" : "audio";
+    else if (kind === "image") {
+      attachKind = mimeKind === "video" || mimeKind === "audio" ? mimeKind : "image";
+    } else if (kind === "video") {
+      attachKind = mimeKind === "image" || mimeKind === "audio" ? mimeKind : "video";
+    } else if (mimeKind === "audio" || mimeKind === "image" || mimeKind === "video") {
+      attachKind = mimeKind;
+    } else {
+      attachKind = "file";
+    }
     return {
-      name: media.fileName ?? `${kind} WhatsApp`,
-      meta: formatAttachmentMeta(contentType, media.fileLength),
+      name,
+      meta: formatAttachmentMeta(contentType, media.fileLength, name),
       kind: attachKind,
       mimeType: contentType,
       ...(media.fileLength != null ? { sizeBytes: Number(media.fileLength) } : {}),
@@ -161,17 +167,39 @@ export function extractContent(message = {}, options = {}) {
   if (message.reactionMessage) return null;
 
   const extended = message.extendedTextMessage;
-  let text = message.conversation ?? extended?.text ?? "";
   const attachment = attachmentOf(message, options);
-  if (!text && attachment) {
+  let text = message.conversation ?? extended?.text ?? "";
+  // Legenda real de media (imagem/vídeo/documento). Stickers nunca têm
+  // legenda nem placeholder: o texto fica vazio e a app mostra o anexo.
+  const isSticker = Boolean(message.stickerMessage);
+  if (!text && !isSticker) {
     const media =
-      message.imageMessage ?? message.videoMessage ?? message.documentMessage ?? {};
-    text = media.caption ?? `[${attachment.name}]`;
+      message.imageMessage ?? message.videoMessage ?? message.documentMessage ?? null;
+    const caption = media && typeof media.caption === "string" ? media.caption : "";
+    if (caption) text = caption;
   }
-  if (!text) return null;
+  if (!text && !attachment) return null;
 
-  const quotedId = extended?.contextInfo?.stanzaId ?? null;
+  const contextInfo =
+    extended?.contextInfo ??
+    message.imageMessage?.contextInfo ??
+    message.videoMessage?.contextInfo ??
+    message.documentMessage?.contextInfo ??
+    message.audioMessage?.contextInfo ??
+    message.stickerMessage?.contextInfo ??
+    null;
+  const quotedId = contextInfo?.stanzaId ?? null;
   return { text, attachment, quotedId };
+}
+
+/**
+ * Edição recebida em `messages.update` (Baileys: update.message.editedMessage
+ * .message). Devolve o conteúdo extraído ou null quando não é uma edição.
+ */
+export function extractEditedContent(update) {
+  const inner = update?.message?.editedMessage?.message;
+  if (!inner || typeof inner !== "object") return null;
+  return extractContent(inner);
 }
 
 export function reactionOf(raw) {
@@ -326,4 +354,115 @@ export function normalizeBaileysMessage(
     replyWaId: content.quotedId ?? null,
     ...(content.editedOfId ? { editedOfId: `${remoteJid}:${content.editedOfId}` } : {}),
   };
+}
+
+/** Consulta um mapa JID->nome, tentando também o alias LID<->PN conhecido. */
+export function aliasedName(map, jid, lidToPn, pnToLid) {
+  if (!(map instanceof Map)) return "";
+  const bare = bareJid(jid);
+  if (!bare) return "";
+  const direct = map.get(bare);
+  if (typeof direct === "string" && direct.trim()) return direct;
+  let alt = "";
+  if (isLidJid(bare)) alt = lidToPn?.get?.(bare) ?? "";
+  else if (isPnJid(bare)) alt = pnToLid?.get?.(bare) ?? "";
+  if (alt) {
+    const viaAlias = map.get(alt);
+    if (typeof viaAlias === "string" && viaAlias.trim()) return viaAlias;
+  }
+  return "";
+}
+
+/** Aliases PN/LID conhecidos de um membro (excluindo o próprio id canónico). */
+export function memberAliases(rec = {}, id = "", lidToPn, pnToLid) {
+  const out = [];
+  const add = (jid) => {
+    const bare = bareJid(jid);
+    if (!bare || bare === id) return;
+    if (!(isPnJid(bare) || isLidJid(bare))) return;
+    if (!out.includes(bare)) out.push(bare);
+  };
+  const canonical = bareJid(id);
+  const pn = isPnJid(canonical)
+    ? canonical
+    : lidToPn?.get?.(canonical) || rec.pn || (isPnJid(rec.id) ? bareJid(rec.id) : "");
+  const lid = isLidJid(canonical)
+    ? canonical
+    : pnToLid?.get?.(canonical) || rec.lid || (isLidJid(rec.id) ? bareJid(rec.id) : "");
+  for (const raw of [rec.pn, rec.lid, rec.id, pn, lid]) add(raw);
+  if (pn && pnToLid?.get?.(pn)) add(pnToLid.get(pn));
+  if (lid && lidToPn?.get?.(lid)) add(lidToPn.get(lid));
+  return out;
+}
+
+/**
+ * Identidade apresentável de um membro/autor: contacto (agenda) > nome
+ * escolhido no WhatsApp (pushName) > nome de participante > fallback.
+ */
+export function resolveMemberIdentity({
+  id = "",
+  contactName = "",
+  pushName = "",
+  participantName = "",
+  fallbackName = "",
+} = {}) {
+  const clean = (v) => (typeof v === "string" ? v.trim() : "");
+  const contact = clean(contactName);
+  if (contact) return { name: wellFormed(contact), nameSource: "contact" };
+  const push = clean(pushName);
+  if (push) return { name: wellFormed(push), nameSource: "profile" };
+  const participant = clean(participantName);
+  if (participant) return { name: wellFormed(participant), nameSource: "profile" };
+  return {
+    name: wellFormed(clean(fallbackName) || fallbackTitle(id)),
+    nameSource: "fallback",
+  };
+}
+
+/** Nome de autor que é apenas placeholder/fallback (não um nome real). */
+export function isPlaceholderAuthorName(name, jid = "") {
+  const value = String(name ?? "").trim();
+  if (!value) return true;
+  if (value === "Marina Silva") return true;
+  if (/^Grupo Whats ?App\b/i.test(value)) return true;
+  if (
+    value === "Participante WhatsApp" ||
+    value === "Contacto WhatsApp" ||
+    value === "WhatsApp" ||
+    value === "Eu"
+  ) {
+    return true;
+  }
+  if (/^\+?\d+$/.test(value)) return true;
+  // JIDs crus, mas não nomes escolhidos que comecem por @ (ex.: @username).
+  if (/^[^@\s]+@(?:s\.whatsapp\.net|lid|g\.us|c\.us)$/i.test(value)) return true;
+  const bare = bareJid(jid);
+  if (bare && value === bare) return true;
+  if (bare && value === userPart(bare)) return true;
+  return false;
+}
+
+/**
+ * Se `text` for exatamente o placeholder antigo de um anexo (`[nome]` ou
+ * `nome`, sem distinguir maiúsculas), devolve esse anexo; senão null.
+ */
+export function lookupStatusOf(hit) {
+  if (!hit || typeof hit !== "object") return "";
+  const raw =
+    hit.status && typeof hit.status === "object" ? hit.status.status : hit.status;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export function placeholderAttachmentOf(text, attachments) {
+  const value = String(text ?? "").trim();
+  if (!value || !Array.isArray(attachments)) return null;
+  const lower = value.toLowerCase();
+  for (const att of attachments) {
+    if (!att || typeof att !== "object") continue;
+    const name = typeof att.name === "string" ? att.name.trim() : "";
+    if (!name) continue;
+    const nameLower = name.toLowerCase();
+    if (lower === nameLower || lower === `[${nameLower}]`) return att;
+  }
+  return null;
 }

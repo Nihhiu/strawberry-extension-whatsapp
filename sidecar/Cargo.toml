@@ -1,0 +1,44 @@
+[package]
+name = "strawberry-whatsapp-sidecar"
+version = "0.4.0"
+edition = "2021"
+description = "Rust WhatsApp sidecar for Strawberry (bridge/1.7, stdio NDJSON + HTTP/SSE). Substitui o bridge Node/Baileys; ver docs/research/whatsapp-rust-spike.md."
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "server"
+path = "src/main.rs"
+
+[features]
+# Backend real whatsapp-rust (Fase 0 spike). O build por omissão compila e
+# testa sem a lib (backend offline/desligado); `--features whatsapp` liga o
+# adapter em backend_whatsapp.rs quando o spike o validar.
+whatsapp = ["dep:whatsapp-rust"]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time", "signal", "process", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+axum = "0.7"
+futures-core = "0.3"
+futures-util = "0.3"
+chrono = "0.4"
+base64 = "0.22"
+sha1 = "0.10"
+# rusqlite 0.43: exige libsqlite3-sys ^0.40, a mesma versão
+# (links="sqlite3") que a storage da lib whatsapp-rust exige — com a
+# 0.32 o resolver falha por conflito de `links` entre dois libsqlite3-sys.
+rusqlite = { version = "0.43", features = ["bundled"] }
+unicode-segmentation = "1"
+qrcode = "0.14"
+# Backend real (Fase 1): lib whatsapp-rust pinada na rev exata da spike GO
+# (tag v0.9.0). Sem voip/plugins/metrics — manifesto equivalente ao `default`
+# da lib menos essas três (ver docs/research/whatsapp-rust-spike.md).
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8574c261646cdfce780f0bb8a67dd592291852d2", default-features = false, features = ["sqlite-storage", "sqlite-storage-bundled", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "signal", "ring"], optional = true }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = 3

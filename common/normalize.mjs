@@ -86,6 +86,8 @@ export function buildConversation({
   avatarUrl,
   members,
   description,
+  space,
+  isSpaceAnnounce,
 }) {
   return {
     id: `${providerId}:${externalId}`,
@@ -110,7 +112,57 @@ export function buildConversation({
     ...(avatarUrl ? { avatarUrl } : {}),
     ...(Array.isArray(members) && members.length ? { members } : {}),
     ...(description ? { description } : {}),
+    ...(space ? { space } : {}),
+    ...(isSpaceAnnounce ? { isSpaceAnnounce: true } : {}),
   };
+}
+
+const EXT_KINDS = {
+  jpg: "image",
+  jpeg: "image",
+  png: "image",
+  webp: "image",
+  gif: "image",
+  bmp: "image",
+  heic: "image",
+  svg: "image",
+  mp4: "video",
+  m4v: "video",
+  mov: "video",
+  mkv: "video",
+  webm: "video",
+  "3gp": "video",
+  avi: "video",
+  mp3: "audio",
+  wav: "audio",
+  ogg: "audio",
+  oga: "audio",
+  opus: "audio",
+  m4a: "audio",
+  aac: "audio",
+  amr: "audio",
+  flac: "audio",
+};
+
+function extensionOf(name) {
+  const base = String(name ?? "").trim().toLowerCase();
+  if (!base || !base.includes(".")) return "";
+  const ext = base.split(".").pop() ?? "";
+  return /^[a-z0-9]{1,5}$/.test(ext) ? ext : "";
+}
+
+/**
+ * Tipo de anexo deduzido do MIME e, em fallback, da extensão do nome.
+ * Devolve undefined se não for possível reconhecer (o chamador decide).
+ */
+export function kindFromMime(mimeType, name = "") {
+  const base = String(mimeType ?? "").split(";")[0].trim().toLowerCase();
+  if (base.startsWith("image/")) return "image";
+  if (base.startsWith("video/")) return "video";
+  if (base.startsWith("audio/") || base === "application/ogg") return "audio";
+  const ext = extensionOf(name);
+  if (ext && EXT_KINDS[ext]) return EXT_KINDS[ext];
+  return undefined;
 }
 
 /**
@@ -127,14 +179,8 @@ export function normalizeAttachment(a) {
   const sizeBytes = a.sizeBytes ?? a.size ?? undefined;
   const id = a.id ?? a.mediaId ?? undefined;
   const url = a.url ?? (id != null ? `/media/${encodeURIComponent(id)}` : undefined);
-  const meta = a.meta ?? formatAttachmentMeta(mimeType, sizeBytes);
-  const kind =
-    a.kind ??
-    (mimeType?.startsWith("image/")
-      ? "image"
-      : mimeType?.startsWith("audio/")
-        ? "audio"
-        : undefined);
+  const meta = a.meta ?? formatAttachmentMeta(mimeType, sizeBytes, name);
+  const kind = a.kind ?? kindFromMime(mimeType, name);
   return {
     name: String(name),
     meta,
@@ -192,10 +238,118 @@ export function buildMessage({
   };
 }
 
-export function formatAttachmentMeta(contentType, sizeBytes) {
-  const kind = String(contentType ?? "ficheiro").split("/").pop()?.toUpperCase() ?? "FILE";
-  const kb = sizeBytes ? `${Math.max(1, Math.round(sizeBytes / 1024))} KB` : "";
-  return kb ? `${kind} · ${kb}` : kind;
+const EXT_LABELS = {
+  ...Object.fromEntries(Object.keys(EXT_KINDS).map((ext) => [ext, ext.toUpperCase()])),
+  pdf: "PDF",
+  doc: "DOC",
+  docx: "DOCX",
+  xls: "XLS",
+  xlsx: "XLSX",
+  ppt: "PPT",
+  pptx: "PPTX",
+  odt: "ODT",
+  ods: "ODS",
+  odp: "ODP",
+  rtf: "RTF",
+  zip: "ZIP",
+  rar: "RAR",
+  "7z": "7Z",
+  tar: "TAR",
+  gz: "GZ",
+  txt: "TXT",
+  csv: "CSV",
+  md: "MD",
+  json: "JSON",
+  xml: "XML",
+  apk: "APK",
+  epub: "EPUB",
+  gp: "GP",
+  gpx: "GPX",
+  heic: "HEIC",
+  svg: "SVG",
+};
+
+const MIME_LABELS = {
+  "application/pdf": "PDF",
+  "application/zip": "ZIP",
+  "application/x-zip-compressed": "ZIP",
+  "application/x-rar-compressed": "RAR",
+  "application/vnd.rar": "RAR",
+  "application/x-7z-compressed": "7Z",
+  "application/msword": "DOC",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "DOCX",
+  "application/vnd.ms-excel": "XLS",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "XLSX",
+  "application/vnd.ms-powerpoint": "PPT",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "PPTX",
+  "application/vnd.oasis.opendocument.text": "ODT",
+  "application/vnd.oasis.opendocument.spreadsheet": "ODS",
+  "application/vnd.oasis.opendocument.presentation": "ODP",
+  "application/rtf": "RTF",
+  "application/json": "JSON",
+  "application/xml": "XML",
+  "text/plain": "TXT",
+  "text/csv": "CSV",
+  "text/markdown": "MD",
+  "text/html": "HTML",
+  "text/xml": "XML",
+  "image/jpeg": "JPG",
+  "image/jpg": "JPG",
+  "image/png": "PNG",
+  "image/webp": "WEBP",
+  "image/gif": "GIF",
+  "image/bmp": "BMP",
+  "image/heic": "HEIC",
+  "image/svg+xml": "SVG",
+  "video/mp4": "MP4",
+  "video/3gpp": "3GP",
+  "video/quicktime": "MOV",
+  "video/webm": "WEBM",
+  "video/x-matroska": "MKV",
+  "video/x-msvideo": "AVI",
+  "audio/ogg": "OGG",
+  "audio/opus": "OPUS",
+  "audio/mpeg": "MP3",
+  "audio/mp4": "M4A",
+  "audio/aac": "AAC",
+  "audio/amr": "AMR",
+  "audio/wav": "WAV",
+  "audio/x-wav": "WAV",
+  "audio/flac": "FLAC",
+  "application/ogg": "OGG",
+  "application/vnd.android.package-archive": "APK",
+  "application/epub+zip": "EPUB",
+};
+
+function formatSize(sizeBytes) {
+  const n = Number(sizeBytes);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024) return `${Math.max(1, Math.round(n))} B`;
+  const kb = n / 1024;
+  if (kb < 1024) return `${Math.max(1, Math.round(kb))} KB`;
+  const mb = kb / 1024;
+  const short = (v) => (v >= 10 ? String(Math.round(v)) : String(Math.round(v * 10) / 10));
+  if (mb < 1024) return `${short(mb)} MB`;
+  return `${short(mb / 1024)} GB`;
+}
+
+export function formatAttachmentMeta(contentType, sizeBytes, name) {
+  const ext = extensionOf(name);
+  const base = String(contentType ?? "").split(";")[0].trim().toLowerCase();
+  let label = "";
+  if (ext) {
+    label = EXT_LABELS[ext] ?? (/^[a-z0-9]{1,5}$/.test(ext) ? ext.toUpperCase() : "");
+  }
+  if (!label && base) {
+    label = MIME_LABELS[base] ?? "";
+    if (!label) {
+      const subtype = base.split("/").pop() ?? "";
+      if (/^[a-z0-9]{1,4}$/.test(subtype)) label = subtype.toUpperCase();
+    }
+  }
+  if (!label) label = "FILE";
+  const size = formatSize(sizeBytes);
+  return size ? `${label} · ${size}` : label;
 }
 
 /** Assinatura mágica de imagem → MIME (null se não for um formato suportado). */
