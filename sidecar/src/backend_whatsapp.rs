@@ -48,6 +48,7 @@ use whatsapp_rust::types::message::MessageInfo;
 use whatsapp_rust::waproto::protobuf::MessageField;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::store::SqliteStore;
+use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::{Client, EditRequest, GroupHierarchy, GroupMetadata, GroupOverview, Jid, MessageId, MessageRef, SendRequest, SendResult, SubgroupKind};
 
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -1174,8 +1175,13 @@ async fn build_and_spawn(shared: &Arc<Shared>, dir: &Path, sink: &Sink) -> Resul
 
     let sink_h = sink.clone();
     let shared_h = shared.clone();
+    // Nome mostrado em "Dispositivos ligados" no telemóvel. Sem override a lib
+    // envia `os: "rust"` e o WhatsApp mostra literalmente "rust". O override só
+    // se aplica a novos emparelhamentos (sessões antigas mantêm o nome antigo).
+    let device_props = DevicePropsOverride::new().with_os("Strawberry");
     let bot = Bot::builder()
         .with_backend(store)
+        .with_device_props(device_props)
         .on_event(move |event: Arc<Event>, client: Arc<Client>| {
             let sink = sink_h.clone();
             let shared = shared_h.clone();

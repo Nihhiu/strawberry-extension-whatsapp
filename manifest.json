@@ -1,7 +1,7 @@
 {
   "id": "com.strawberry.whatsapp",
   "name": "WhatsApp",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "WhatsApp chats extension. In WhatsApp, go to Settings → Linked Devices and scan the QR code shown in Strawberry. Runs as a single Rust sidecar binary (no Node). Upgrading from 0.3.x requires linking again with the QR code; your locally stored history is kept. Experimental — unofficial automation may put your account at risk.",
   "platform": {
     "name": "WhatsApp",

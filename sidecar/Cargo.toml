@@ -1,6 +1,6 @@
 [package]
 name = "strawberry-whatsapp-sidecar"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Rust WhatsApp sidecar for Strawberry (bridge/1.7, stdio NDJSON + HTTP/SSE). Substitui o bridge Node/Baileys; ver docs/research/whatsapp-rust-spike.md."
 license = "MIT"
