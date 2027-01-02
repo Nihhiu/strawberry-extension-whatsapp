@@ -1171,17 +1171,43 @@ impl App {
         self.backend.delete_message(&rec.ref_json, &rec.wa_key).await
     }
 
-    async fn read_handler(&self, params: &Value) -> BridgeResult<()> {
+    async fn read_handler(self: &Arc<Self>, params: &Value) -> BridgeResult<()> {
         self.require_logged_in().await?;
         let ids = params.get("messageIds").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let keys: Vec<Value> = ids
+        let recs: Vec<crate::store::RefRec> = ids
             .iter()
             .filter_map(|v| v.as_str())
             .filter_map(|id| self.store.find_ref(id))
-            .map(|rec| rec.wa_key)
             .collect();
-        if !keys.is_empty() {
-            self.backend.read_receipts(keys).await?;
+        if recs.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<Value> = recs.iter().map(|rec| rec.wa_key.clone()).collect();
+        self.backend.read_receipts(keys).await?;
+        // Sucesso no backend: zera o store local já (sem depender de um
+        // ChatUpdate unreadCount=0 a seguir). remember_chat persiste em
+        // SQLite de imediato; broadcast só quando o unread mudou.
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut touched: Vec<String> = Vec::new();
+        for rec in &recs {
+            let jid = self.store.canonical_dm_jid(&rec.chat_jid);
+            if jid.is_empty() || !seen.insert(jid.clone()) {
+                continue;
+            }
+            let had_unread = self.store.get_chat(&jid).map(|c| c.unread).unwrap_or(0);
+            self.store.remember_chat(
+                &jid,
+                ChatPatch {
+                    unread: Some(0),
+                    ..Default::default()
+                },
+            );
+            if had_unread != 0 {
+                touched.push(jid);
+            }
+        }
+        for jid in &touched {
+            self.broadcast_conversation_changed(jid).await;
         }
         Ok(())
     }
@@ -2058,6 +2084,40 @@ mod tests {
         // typing roteado (fake regista)
         app.dispatch("typing", &json!({"conversationId": "351920000000@s.whatsapp.net", "typing": true})).await.unwrap();
         assert_eq!(state.lock().unwrap().typing_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_read_zeroes_local_unread() {
+        let (app, state) = logged_in_app_with_fake("fake-read-unread");
+        const JID: &str = "351920000000@s.whatsapp.net";
+        let sent = app
+            .dispatch("send", &json!({"conversationId": JID, "text": "olá"}))
+            .await
+            .unwrap();
+        let sent_id = sent["id"].as_str().unwrap().to_string();
+        app.store.remember_chat(
+            JID,
+            ChatPatch {
+                unread: Some(3),
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.store.get_chat(JID).unwrap().unread, 3);
+
+        // ids desconhecidos: keys vazio ⇒ Ok(()) e unread intacto
+        app.dispatch("read", &json!({"messageIds": ["desconhecida:9"]})).await.unwrap();
+        assert_eq!(app.store.get_chat(JID).unwrap().unread, 3);
+        assert!(state.lock().unwrap().read_keys.is_empty());
+
+        // read com id conhecido ⇒ backend OK e store local zera já,
+        // com broadcast conversation.updated para a conversa tocada
+        let mut rx = app.subscribe();
+        app.dispatch("read", &json!({"messageIds": [sent_id]})).await.unwrap();
+        assert_eq!(state.lock().unwrap().read_keys.len(), 1);
+        assert_eq!(app.store.get_chat(JID).unwrap().unread, 0);
+        let ev = rx.try_recv().expect("broadcast conversation.updated");
+        assert_eq!(ev["type"], "conversation.updated");
+        assert_eq!(ev["conversationId"], format!("{PROVIDER_ID}:{JID}"));
     }
 
     #[tokio::test]

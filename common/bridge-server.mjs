@@ -1,6 +1,6 @@
 // Strawberry — harness partilhado das bridges (protocolo Bridge v1).
 //
-// Cada bridge real (Telegram, Matrix, Email) é um servidor HTTP local
+// Cada bridge real é um servidor HTTP local
 // que implementa exatamente os mesmos endpoints da bridge de exemplo
 // (samples/echo-bridge): /health, /capabilities, /conversations,
 // /conversations/:id/messages, /messages/send|edit|react|hide|delete|typing|read e /events (SSE).
